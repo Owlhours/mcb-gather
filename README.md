@@ -1,0 +1,45 @@
+# MCB Gather
+
+**A Minecraft 26.2 bot that starts with an empty inventory, gets the materials for a schematic itself, and then builds
+it.** It chops, mines, crafts and smelts what the build needs in survival, walks back, and hands over to
+[MCB Builder](https://github.com/Owlhours/mcb-builder), which does the building.
+
+> **In development. There is no release yet, and no code or download here.** This page says what it is and how far it
+> has got. The builder is released and works today, with materials you supply:
+> [download MCB Builder](https://github.com/Owlhours/mcb-builder/releases/latest).
+
+## How it works
+
+1. **It reads the schematic** and lists what is needed, what it can get, and what it can't get yet.
+2. **It plans backwards from the game's own recipes:** which blocks to break, what to craft or smelt, and which tools
+   and stations that takes.
+3. **It does one step, then plans again** from what is really in the inventory, so anything used up on the way is noticed.
+4. **It goes back and builds,** then checks the result against the schematic.
+
+It plays through your own character. Walking and mining use [Baritone](https://github.com/cabaletta/baritone) for now;
+a walker and a miner of its own are being developed.
+
+## Where it stands (December 2026)
+
+| | |
+|---|---|
+| **Works in tests** | Small builds of 4 to 238 blocks, from an empty inventory: 139 of 148 runs finished correctly |
+| **Can get** | Wood, dirt, sand, gravel, clay, stone and its variants, coal, iron, copper, and what can be crafted or smelted from them |
+| **Being worked on** | Bigger builds (the first target is 5,000 blocks within 24 hours), wool, grass blocks, concrete, obsidian and a Nether portal, farms, monsters |
+| **Not yet** | Most materials from mobs, the Nether or the End; multiplayer servers |
+
+About those numbers: the runs were made in real Minecraft, in singleplayer on peaceful, on ten small test builds in
+worlds that were also used during development. Expect it to do worse in worlds it has never seen; that test comes next.
+Most schematics people share still need at least one material it can't get.
+
+## When there is a release
+
+It will appear on this repository's releases page. Before that, it has to get through a longer test on the merged code,
+including checks that it leaves a player's house and chests alone.
+
+## Licence
+
+MIT, for this project's original work; see [LICENSE](LICENSE). Like the builder, it is written by Claude agents, with a
+person setting the goals and making the calls.
+
+NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
