@@ -1,0 +1,3 @@
+-Dmcbc.ownWalk=off
+-Dmcbc.ownMine=off
+--exclude-classname=.*\.OwnWalkGateTest

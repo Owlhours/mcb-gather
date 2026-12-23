@@ -1,0 +1,6 @@
+# Read by tools/test-client.sh. The classes that need the own walker and the builder's swimming on (both fixed when the game starts): a second run
+if [[ " $* " == *--scan-class-path* || " $* " == *FleeTest* || " $* " == *SwimLegTest* || " $* " == *OwnWalk* ]]; then
+    export MCB_SWIM=1
+    run -Dmcbc.ownWalk=on -Dmcbc.ownMine=${OWN_MINE:-off} -jar "$JUNIT_CP" execute --disable-banner --details=tree --class-path "$W/test:$W/main:$CP" \
+        --scan-class-path "$W/test" --include-classname '.*\.(FleeTest|SwimLegTest|OwnWalk[A-Za-z]*Test)' || rc=1
+fi

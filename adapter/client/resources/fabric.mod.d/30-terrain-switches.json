@@ -1,0 +1,3 @@
+{
+  "entrypoints": { "client": ["mcbc.gather.TerrainSwitches"] }
+}

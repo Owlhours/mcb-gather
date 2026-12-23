@@ -1,0 +1,6 @@
+{
+  "entrypoints": { "client": ["mcbc.GatherMod"] },
+  "mixins": ["mcb-gather.mixins.json", "mcb-client-baritone.mixins.json"],
+  "depends": { "fabric-lifecycle-events-v1": "*" },
+  "suggests": { "baritone-meteor": "*" }
+}

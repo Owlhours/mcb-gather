@@ -1,0 +1,138 @@
+package mcb.gather;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Which natural overworld blocks v1 breaks for which item, and what each costs. This is the one hand-made table of the
+ * gatherer: it is not a recipe list (recipes come from the game) but the set of blocks the bot is allowed to go out and
+ * break, with the item each drops without Silk Touch. What tool each needs is asked of the game.
+ *
+ * <p>Costs are in "crafts" (one crafting action = 1): about what a block takes to find, reach and break, per item.
+ */
+public final class Sources {
+    private Sources() { }
+
+    /** One natural block: the item it drops, items per block (average), cost per block. */
+    public record Natural(String block, String drops, double perBlock, double cost) { }
+
+    public static final List<Natural> NATURAL = List.of(
+        // wood: every overworld log drops itself
+        n("oak_log", 2), n("birch_log", 2), n("spruce_log", 2), n("jungle_log", 2.5), n("acacia_log", 2.5),
+        n("dark_oak_log", 2.5), n("mangrove_log", 3), n("cherry_log", 3), n("pale_oak_log", 3),
+        // ground
+        new Natural("grass_block", "dirt", 1, 1), new Natural("dirt", "dirt", 1, 1), n("coarse_dirt", 1.5),
+        n("sand", 1.2), n("red_sand", 2), n("gravel", 1.5), new Natural("clay", "clay_ball", 4, 3),
+        // stone
+        new Natural("stone", "cobblestone", 1, 1.5), new Natural("deepslate", "cobbled_deepslate", 1, 3),
+        n("granite", 2), n("diorite", 2), n("andesite", 2), n("tuff", 3), n("sandstone", 2), n("red_sandstone", 3),
+        // ores
+        new Natural("coal_ore", "coal", 1, 6), new Natural("deepslate_coal_ore", "coal", 1, 9),
+        new Natural("iron_ore", "raw_iron", 1, 9), new Natural("deepslate_iron_ore", "raw_iron", 1, 12),
+        new Natural("copper_ore", "raw_copper", 3.5, 9), new Natural("deepslate_copper_ore", "raw_copper", 3.5, 12),
+        // rarer and deeper: drop counts from the loot tables, cost by how thin the veins are
+        new Natural("redstone_ore", "redstone", 4.5, 15), new Natural("deepslate_redstone_ore", "redstone", 4.5, 18),
+        new Natural("lapis_ore", "lapis_lazuli", 6.5, 18), new Natural("deepslate_lapis_ore", "lapis_lazuli", 6.5, 21),
+        new Natural("gold_ore", "raw_gold", 1, 18), new Natural("deepslate_gold_ore", "raw_gold", 1, 21),
+        new Natural("diamond_ore", "diamond", 1, 30), new Natural("deepslate_diamond_ore", "diamond", 1, 33),
+        new Natural("emerald_ore", "emerald", 1, 40), new Natural("deepslate_emerald_ore", "emerald", 1, 43),
+        // wild plants a lot is crafted from; none needs a tool. Where each grows: SeedMap
+        n("bamboo", 1.5), n("cactus", 2.5), n("moss_block", 4), new Natural("cocoa", "cocoa_beans", 1.7, 4),
+        n("poppy", 2), n("azure_bluet", 2.5), n("cornflower", 4), n("orange_tulip", 3), n("blue_orchid", 4),
+        n("lily_of_the_valley", 4), n("lilac", 6.5), n("sunflower", 5), n("closed_eyeblossom", 5),
+        new Natural("pink_petals", "pink_petals", 2.5, 9),
+        // the rest of the hand and iron-tool finds. Blocks the bot can already craft (coloured
+        // terracotta, mossy cobblestone, moss carpet, amethyst block) are left to crafting: a far biome is a worse bet
+        n("dandelion", 2), n("oxeye_daisy", 2.5), n("allium", 3), n("red_tulip", 3), n("white_tulip", 3),
+        n("pink_tulip", 3), n("cactus_flower", 4), n("peony", 7), n("rose_bush", 6),
+        new Natural("wildflowers", "wildflowers", 2.5, 6), new Natural("leaf_litter", "leaf_litter", 2, 2),
+        n("firefly_bush", 6), n("sugar_cane", 2), n("pumpkin", 15), new Natural("melon", "melon_slice", 5, 4),
+        n("lily_pad", 4), n("brown_mushroom", 5), n("red_mushroom", 7), new Natural("snow_block", "snowball", 4, 1.5),
+        n("mud", 2), n("mangrove_roots", 2), n("muddy_mangrove_roots", 3), n("calcite", 6), n("smooth_basalt", 8),
+        new Natural("amethyst_cluster", "amethyst_shard", 2, 24), n("pale_moss_block", 3),
+        // caves
+        n("azalea", 5), n("flowering_azalea", 6), n("spore_blossom", 8), n("big_dripleaf", 6), n("rooted_dirt", 4),
+        n("pointed_dripstone", 5), n("dripstone_block", 5), n("sulfur", 5), n("cinnabar", 5),
+        // chance drops: perBlock is the loot table's chance, the executor walks to the drop itself (see CHANCE)
+        new Natural("gravel", "flint", 0.1, 1.5),
+        new Natural("oak_leaves", "apple", 0.005, 0.3), new Natural("dark_oak_leaves", "apple", 0.005, 0.3),
+        new Natural("oak_leaves", "oak_sapling", 0.05, 0.3), new Natural("birch_leaves", "birch_sapling", 0.05, 0.3),
+        new Natural("spruce_leaves", "spruce_sapling", 0.05, 0.3), new Natural("jungle_leaves", "jungle_sapling", 0.025, 0.3),
+        new Natural("acacia_leaves", "acacia_sapling", 0.05, 0.3), new Natural("dark_oak_leaves", "dark_oak_sapling", 0.05, 0.3),
+        new Natural("cherry_leaves", "cherry_sapling", 0.05, 0.3), new Natural("pale_oak_leaves", "pale_oak_sapling", 0.05, 0.3),
+        new Natural("short_grass", "wheat_seeds", 0.125, 0.3), new Natural("tall_grass", "wheat_seeds", 0.125, 0.3),
+        new Natural("fern", "wheat_seeds", 0.125, 0.3), new Natural("large_fern", "wheat_seeds", 0.125, 0.3));
+
+    /** Raw items mined deep down: a broken pickaxe there costs a climb to the surface, so the plan makes a spare. */
+    public static final Set<String> DEEP = Set.of("redstone", "lapis_lazuli", "raw_gold", "diamond");
+
+    /**
+     * What grows only in the caves: the drop needs no pickaxe (or a wooden one), but getting down to it does, so the
+     * plan holds a stone pickaxe or better for them.
+     */
+    public static final Set<String> CAVE = Set.of("moss_block", "azalea", "flowering_azalea", "spore_blossom",
+        "big_dripleaf", "rooted_dirt", "pointed_dripstone", "dripstone_block", "sulfur", "cinnabar");
+    /**
+     * The raw items the gatherer had before the rarer blocks were added. Only what is made from these is burnt as fuel: a stored
+     * sapling, bamboo or jukebox must not go into the furnace just because it can now be had again.
+     */
+    public static final Set<String> FUEL_RAWS = Set.of("oak_log", "birch_log", "spruce_log", "jungle_log", "acacia_log",
+        "dark_oak_log", "mangrove_log", "cherry_log", "pale_oak_log", "dirt", "coarse_dirt", "sand", "red_sand", "gravel",
+        "clay_ball", "cobblestone", "cobbled_deepslate", "granite", "diorite", "andesite", "tuff", "sandstone",
+        "red_sandstone", "coal", "raw_iron", "raw_copper");
+
+    /** Items a block drops only now and then: Baritone does not go after such a drop, the gather step walks to it. */
+    public static final Set<String> CHANCE = Set.of("flint", "apple", "oak_sapling", "birch_sapling", "spruce_sapling",
+        "jungle_sapling", "acacia_sapling", "dark_oak_sapling", "cherry_sapling", "pale_oak_sapling", "wheat_seeds");
+    private static final List<String> DIGGING = List.of("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe");
+
+    private static Natural n(String block, double cost) {
+        return new Natural(block, block, 1, cost);
+    }
+
+    /** Raw items that need mobs (v1 reports them as "can't get this yet"). */
+    public static final Set<String> MOB = Set.of("string", "gunpowder", "slime_ball", "bone", "ender_pearl", "spider_eye",
+        "rotten_flesh", "leather", "feather", "ink_sac", "glow_ink_sac", "rabbit_hide", "phantom_membrane", "honeycomb",
+        "egg", "turtle_scute", "armadillo_scute", "prismarine_shard", "prismarine_crystals", "nautilus_shell",
+        "shulker_shell", "breeze_rod", "blaze_rod", "ghast_tear", "magma_cream", "nether_star", "wither_skeleton_skull",
+        "beef", "porkchop", "chicken", "mutton", "rabbit", "cod", "salmon", "tropical_fish", "pufferfish");
+
+    /** Raw items from the nether or the end. */
+    public static final Set<String> OTHER_DIMENSION = Set.of("netherrack", "quartz", "nether_quartz_ore", "glowstone_dust",
+        "soul_sand", "soul_soil", "basalt", "blackstone", "nether_wart", "crimson_stem", "warped_stem", "ancient_debris",
+        "netherite_scrap", "magma_block", "nether_bricks", "nether_brick", "end_stone", "chorus_fruit", "purpur_block",
+        "shroomlight", "crying_obsidian", "warped_wart_block", "nether_wart_block", "gilded_blackstone", "nether_gold_ore");
+
+    /**
+     * The sources for every item the natural blocks drop, given what the game says each block needs held
+     * ({@code toolsFor}: block -> items that are the right tool for it; empty or absent = the hand will do).
+     */
+    public static Map<String, Source> sources(Map<String, List<String>> toolsFor) {
+        Map<String, List<Natural>> byItem = new LinkedHashMap<>();
+        for (Natural n : NATURAL) byItem.computeIfAbsent(n.drops, k -> new ArrayList<>()).add(n);
+        Map<String, Source> out = new LinkedHashMap<>();
+        for (var e : byItem.entrySet()) {
+            // one source per item: its blocks, a tool that works on every one of them that needs one (the bot may come
+            // upon any of them), and the cheapest per-item cost
+            List<String> blocks = new ArrayList<>();
+            List<String> tools = null;
+            double cost = Double.MAX_VALUE;
+            for (Natural n : e.getValue()) {
+                blocks.add(n.block);
+                List<String> t = toolsFor.getOrDefault(n.block, List.of());
+                if (!t.isEmpty()) {
+                    if (tools == null) tools = new ArrayList<>(t);
+                    else tools.retainAll(t);
+                }
+                cost = Math.min(cost, n.cost / n.perBlock);
+            }
+            if (tools == null) tools = List.of();
+            if (CAVE.contains(e.getKey())) tools = DIGGING;
+            out.put(e.getKey(), new Source(e.getKey(), blocks, tools, cost));
+        }
+        return out;
+    }
+}

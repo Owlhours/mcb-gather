@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "mcbc.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": ["GatherMinecraftMixin", "BaseGuardMixin", "RecChunkMixin", "RecGameModeMixin", "BreakResumeMixin", "AimFreeMixin", "ClientRateMixin", "StepServerMixin", "EventLoopInvoker", "ServerTimeAccessor", "StepFpsMixin", "MineClockMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
