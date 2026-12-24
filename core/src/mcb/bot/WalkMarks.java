@@ -14,7 +14,7 @@ final class WalkMarks {
     final boolean[] alarm = new boolean[StateInfo.N];
     /** Sweet berry bushes that hurt (from age 1 on). */
     final boolean[] thorns = new boolean[StateInfo.N];
-    private final int[] shut;
+    private int[] shut;
     private final IntArrayList rungs = new IntArrayList();
     private boolean[] wasHazard, wasWalk;
     private byte[] wasRung;
@@ -33,6 +33,13 @@ final class WalkMarks {
 
     /** State s (a vine ...) is climbed like a ladder. */
     void rung(int s) { rungs.add(s); }
+
+    /** State s is a hazard and no way through. */
+    void shut(int s) {
+        shut = java.util.Arrays.copyOf(shut, shut.length + 1);
+        shut[shut.length - 1] = s;
+        wasHazard = null;
+    }
 
     void on() {
         if (depth++ > 0) return;

@@ -98,13 +98,16 @@ class MineStepTest {
         assertFalse(m.belowStairs(4, -18, 0));
     }
 
-    @Test void theHoleIsItsOwnOnlyOnceItDug() {
+    @Test void onlyTheCellsItOpenedInThisStepAreItsOwnHole() {
         MineStep m = new MineStep();
         m.begin(1);
-        assertFalse(m.dugDown());
+        assertFalse(m.isOwn(1, 0, 0));
         m.stairs(stairs(1, 4), 0, 1, 0);
-        assertTrue(m.dugDown());
+        m.stepDone();
+        assertTrue(m.isOwn(1, 0, 0)); assertFalse(m.isOwn(2, -1, 0), "not reached yet");
+        m.broke(5, 0, 5);
+        assertTrue(m.isOwn(5, 0, 5));
         m.begin(1);
-        assertFalse(m.dugDown());
+        assertFalse(m.isOwn(1, 0, 0)); assertFalse(m.isOwn(5, 0, 5));
     }
 }

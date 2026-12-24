@@ -57,7 +57,7 @@ final class GatherBaritone {
             if (pl != null) BaritoneAPI.getSettings().legitMineYLevel.value = pl.getBlockY();
         }
         run(() -> {
-            BaritoneAPI.getSettings().allowDownward.value = true;
+            BaritoneAPI.getSettings().allowDownward.value = !careful;
             b().getMineProcess().mine(0, bs);
             if (!never.isEmpty()) ok[0] = blacklist(b().getMineProcess(), never);
         });
@@ -101,12 +101,14 @@ final class GatherBaritone {
     /** A list whose contains() is a set lookup (Baritone checks every candidate against it). */
     private static final class FastList extends ArrayList<BlockPos> {
         private final java.util.Set<BlockPos> set = new java.util.HashSet<>();
+        /** In the Nether also what a rule leaves out; else null. */
+        private final NetherWatch.LeaveOut rule;
 
-        FastList(java.util.Collection<BlockPos> c) { super(c); set.addAll(c); }
+        FastList(java.util.Collection<BlockPos> c) { super(c); set.addAll(c); rule = c instanceof NetherWatch.LeaveOut l ? l : null; }
 
         @Override public boolean add(BlockPos p) { set.add(p.immutable()); return super.add(p); }
 
-        @Override public boolean contains(Object o) { return o instanceof BlockPos p && set.contains(p.immutable()); }
+        @Override public boolean contains(Object o) { return o instanceof BlockPos p && (set.contains(p.immutable()) || rule != null && rule.contains(p)); }
     }
 
     private static boolean blacklist(Object mineProcess, java.util.Set<BlockPos> never) {
@@ -131,14 +133,67 @@ final class GatherBaritone {
 
     /** Walk until standing next to (or on, or under) the block at p. */
     static void getTo(BlockPos p) {
-        run(() -> { BaritoneAPI.getSettings().allowDownward.value = true; b().getCustomGoalProcess().setGoalAndPath(new GoalGetToBlock(p)); });
+        run(() -> { BaritoneAPI.getSettings().allowDownward.value = !careful; b().getCustomGoalProcess().setGoalAndPath(new GoalGetToBlock(p)); });
     }
+
+    /** Walk until the feet are in the cell p; {@code down}: it may dig straight down (off a pillar). */
+    static void stand(BlockPos p, boolean down) {
+        run(() -> { BaritoneAPI.getSettings().allowDownward.value = down; b().getCustomGoalProcess().setGoalAndPath(new baritone.api.pathing.goals.GoalBlock(p)); });
+    }
+
+    /** Blocks Baritone may not dig at all (blocksToAvoidBreaking only makes them dear); {@link Saved#restore} undoes it. */
+    static void neverBreak(List<Block> l) {
+        Settings s = BaritoneAPI.getSettings();
+        List<Block> n = new ArrayList<>(s.blocksToDisallowBreaking.value);
+        for (Block b : l) if (!n.contains(b)) n.add(b);
+        s.blocksToDisallowBreaking.value = n;
+    }
+
+    private static List<Block> avoidBefore;
+
+    /** Baritone does not walk through nether portals (its way round one must not end in the other dimension). */
+    static void avoidPortals(boolean on) {
+        Settings s = BaritoneAPI.getSettings();
+        if (on && avoidBefore == null) {
+            avoidBefore = s.blocksToAvoid.value;
+            List<Block> l = new ArrayList<>(avoidBefore);
+            l.add(net.minecraft.world.level.block.Blocks.NETHER_PORTAL);
+            s.blocksToAvoid.value = l;
+        } else if (!on && avoidBefore != null) { s.blocksToAvoid.value = avoidBefore; avoidBefore = null; }
+    }
+
+    private static boolean careful;
+    private static Object[] carefulBefore;
+
+    /** Over a lava sea: no jumps over gaps, no drop over 3, no cutting a corner downwards, no digging straight down (the user's settings come back with off). */
+    static void careful(boolean on) {
+        Settings s = BaritoneAPI.getSettings();
+        if (on && !careful) {
+            carefulBefore = new Object[] {s.allowParkour.value, s.allowParkourPlace.value, s.allowParkourAscend.value, s.allowDiagonalDescend.value, s.allowOvershootDiagonalDescend.value, s.maxFallHeightNoWater.value};
+            s.allowParkour.value = s.allowParkourPlace.value = s.allowParkourAscend.value = s.allowDiagonalDescend.value = s.allowOvershootDiagonalDescend.value = false;
+            s.maxFallHeightNoWater.value = 3;
+        } else if (!on && careful) {
+            s.allowParkour.value = (Boolean) carefulBefore[0];
+            s.allowParkourPlace.value = (Boolean) carefulBefore[1];
+            s.allowParkourAscend.value = (Boolean) carefulBefore[2];
+            s.allowDiagonalDescend.value = (Boolean) carefulBefore[3];
+            s.allowOvershootDiagonalDescend.value = (Boolean) carefulBefore[4];
+            s.maxFallHeightNoWater.value = (Integer) carefulBefore[5];
+        }
+        careful = on;
+    }
+
+    /** Whether Baritone goes looking, as far as it likes, when it knows no block of the kind ({@link Saved} has the user's). */
+    static void explore(boolean may) { BaritoneAPI.getSettings().exploreForBlocks.value = may; }
 
     /** Walk to the column x, z (any height). */
     static void walkXZ(int x, int z) {
         // a long walk must not dig itself down (seen: a bare-handed shaft at y -6, lava came down it)
         run(() -> { BaritoneAPI.getSettings().allowDownward.value = false; b().getCustomGoalProcess().setGoalAndPath(new GoalXZ(x, z)); });
     }
+
+    /** Whether Baritone may move things in the inventory (it keeps its pickaxe on the hotbar, every tick, also when it does not walk). */
+    static void inventory(boolean may) { BaritoneAPI.getSettings().allowInventory.value = may; }
 
     /**
      * Sets what Baritone may do from now on; when that takes something away while a path is under way, the last order
@@ -166,7 +221,7 @@ final class GatherBaritone {
     }
 
     static void walkNear(BlockPos p, int range) {
-        run(() -> { BaritoneAPI.getSettings().allowDownward.value = true; b().getCustomGoalProcess().setGoalAndPath(new GoalNear(p, range)); });
+        run(() -> { BaritoneAPI.getSettings().allowDownward.value = !careful; b().getCustomGoalProcess().setGoalAndPath(new GoalNear(p, range)); });
     }
 
     /** Baritone is still executing a path (also one it was told to cancel but is finishing a movement of). */
@@ -198,7 +253,7 @@ final class GatherBaritone {
     static final class Saved {
         final boolean allowBreak, allowPlace, allowInventory, autoTool, exploreForBlocks, allowDownward;
         final int legitMineY;
-        final List<Block> avoidBreaking;
+        final List<Block> avoidBreaking, neverBreak;
         final List<net.minecraft.world.item.Item> throwaway;
 
         Saved() {
@@ -212,6 +267,7 @@ final class GatherBaritone {
             legitMineY = s.legitMineYLevel.value;
             userMinY = s.minYLevelWhileMining.value;
             avoidBreaking = new ArrayList<>(s.blocksToAvoidBreaking.value);
+            neverBreak = s.blocksToDisallowBreaking.value;
             throwaway = new ArrayList<>(s.acceptableThrowawayItems.value);
         }
 
@@ -243,6 +299,7 @@ final class GatherBaritone {
             s.legitMineYLevel.value = legitMineY;
             s.minYLevelWhileMining.value = userMinY;
             s.blocksToAvoidBreaking.value = avoidBreaking;
+            s.blocksToDisallowBreaking.value = neverBreak;
             s.acceptableThrowawayItems.value = throwaway;
             PathBorder.restore();
         }

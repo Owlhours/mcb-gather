@@ -25,6 +25,8 @@ final class GatherSim {
     /** Uses left of the tool in hand, per kind. */
     final Map<String, Integer> wear = new HashMap<>();
     final Set<String> near = new HashSet<>();
+    /** Furnaces standing near, and how long the smelting took. */
+    int furnaces, ticks;
     final List<String> log = new ArrayList<>();
     /** Which kind a gather of any kind brings, and what is lost between rounds; null = the first kind, nothing lost. */
     Random rnd;
@@ -66,6 +68,14 @@ final class GatherSim {
         if (has(item) <= 0) throw new Broken("no " + item + " for " + step + " in " + carried());
         inv.merge(item, -1, Integer::sum);
         near.add(item);
+        if (s == Recipe.Station.FURNACE) furnaces = 1;
+    }
+
+    private Plan plan(Set<String> seen) {
+        if (!near.contains(Planner.FURNACE)) furnaces = 0;
+        else if (furnaces == 0) furnaces = 1;
+        p.furnacesNear = furnaces;
+        return p.plan(goal, inv, store, near, seen);
     }
 
     private void take(Step.Take t) {
@@ -108,10 +118,22 @@ final class GatherSim {
     }
 
     private void smelt(Step.Smelt s) {
-        if (s.times() > 64 || s.fuelCount() > 64) throw new Broken("more than a furnace takes: " + s);
+        int items = 0, fuel = 0;
+        for (Step.Smelt.Load l : s.loads()) {
+            if (l.items() > 64 || l.fuel() > 64) throw new Broken("more than a furnace takes: " + s + " " + s.loads());
+            if ((long) l.fuel() * burn.get(s.fuel()) < (long) l.items() * s.recipe().ticks()) throw new Broken("not enough fuel in one furnace: " + s + " " + s.loads());
+            items += l.items();
+            fuel += l.fuel();
+        }
+        if (items != s.times() || fuel != s.fuelCount()) throw new Broken("the loads are not the step: " + s + " " + s.loads());
+        if (s.loads().size() > p.maxFurnaces) throw new Broken("too many furnaces: " + s);
         if (s.uses().size() != 1) throw new Broken("a furnace takes one kind: " + s + " " + s.uses());
-        if ((long) s.fuelCount() * burn.get(s.fuel()) < (long) s.times() * s.recipe().ticks()) throw new Broken("not enough fuel: " + s);
         station(Recipe.Station.FURNACE, s);
+        for (; furnaces < s.loads().size(); furnaces++) {
+            if (has(Planner.FURNACE) <= 0) throw new Broken("only " + furnaces + " furnaces for " + s + " in " + carried());
+            inv.merge(Planner.FURNACE, -1, Integer::sum);
+        }
+        ticks += s.loads().stream().mapToInt(Step.Smelt.Load::items).max().orElse(0) * s.recipe().ticks();
         use(s.uses(), s);
         use(Map.of(s.fuel(), s.fuelCount()), s);
         inv.merge(s.recipe().output(), s.times(), Integer::sum);
@@ -153,7 +175,7 @@ final class GatherSim {
 
     /** One plan, every step in order, and then the goal is carried (but for what the plan says it can't get). Tools do not wear here. */
     Plan whole(Set<String> seen) {
-        Plan plan = p.plan(goal, inv, store, near, seen);
+        Plan plan = plan(seen);
         List<Step> steps = plan.steps();
         // the first craft already holds the later crafts of its recipe up to the first step that is not a craft: those are not made twice
         int folded = plan.afterTakes().isEmpty() || !(plan.afterTakes().get(0) instanceof Step.Craft) ? -1 : steps.size() - plan.afterTakes().size();
@@ -198,7 +220,7 @@ final class GatherSim {
     /** First step, plan again, until a plan has no steps; the rounds taken. */
     int rounds(Set<String> seen, int max) {
         for (int round = 1; round <= max; round++) {
-            Plan plan = p.plan(goal, inv, store, near, seen);
+            Plan plan = plan(seen);
             if (plan.done()) { reached(plan); return round; }
             log.add(plan.first().toString());
             Step s = plan.first();

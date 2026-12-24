@@ -44,6 +44,8 @@ public final class Storage {
         boolean read;
         /** The bot stood where it could click it (it may still not have opened). */
         boolean reached;
+        /** Something built is near it: the player's, or a structure's (see {@link mcb.gather.ChestGuard}). Unknown counts as built. */
+        boolean built = true;
         /** When the run last saw or changed {@link #items}. */
         long atMs;
         /** How often the survey ran from lava or fire on the way to it. */
@@ -113,7 +115,9 @@ public final class Storage {
                     BlockPos other = null;
                     if (s.getBlock() instanceof ChestBlock && s.getValue(ChestBlock.TYPE) != ChestType.SINGLE) other = p.relative(ChestBlock.getConnectedDirection(s));
                     if (other != null && st.box(other) != null) continue;
-                    st.boxes.add(new Box(p, other, k));
+                    Box box = new Box(p, other, k);
+                    box.built = looksBuilt(mc, box.pos, box.other);
+                    st.boxes.add(box);
                 }
             }
         }
@@ -140,6 +144,30 @@ public final class Storage {
 
     /** Why the survey skips a container it cannot reach without digging (GatherRun's survey). */
     static final String NO_WAY = "can't get to it without digging";
+
+    /** What keeps the run off the containers it could not reach: a zone round each with something built by it, and every one itself. */
+    public mcb.gather.ChestGuard chestGuard() {
+        List<int[]> zones = new ArrayList<>(), cells = new ArrayList<>();
+        for (Box b : boxes) {
+            if (b.read || b.reached || b.depot) continue;
+            int[] c = {b.pos.getX(), b.pos.getY(), b.pos.getZ()};
+            cells.add(c);
+            if (b.other != null) cells.add(new int[] {b.other.getX(), b.other.getY(), b.other.getZ()});
+            if (b.built) zones.add(c);
+        }
+        return new mcb.gather.ChestGuard(zones.toArray(int[][]::new), cells.toArray(int[][]::new));
+    }
+
+    /** Whether something built is near the container (see {@link mcb.gather.ChestGuard}). */
+    private static boolean looksBuilt(Minecraft mc, BlockPos p, BlockPos other) {
+        BlockPos q = other == null ? p : other;
+        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+        return mcb.gather.ChestGuard.looksBuilt((x, y, z) -> {
+            BlockState s = mc.level.getBlockState(m.set(x, y, z));
+            return !s.isAir() && s.getFluidState().isEmpty() && !s.canBeReplaced() && !mcbc.GatherBridge.natural(s)
+                && !net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath().endsWith("_ore");
+        }, p.getX(), p.getY(), p.getZ(), q.getX(), q.getY(), q.getZ());
+    }
 
     /** The base: the containers looked into or stood at (and where the run started), plus {@code margin} around. */
     void setBase(int margin) {
@@ -201,6 +229,13 @@ public final class Storage {
             }
         }
         return out;
+    }
+
+    /** How many of the item lie in containers the run can take from, the registered supply containers aside. */
+    public int countOwn(Item it) {
+        int n = 0;
+        for (Box b : boxes) if (b.usable() && !b.supply) n += b.count(it);
+        return n;
     }
 
     /** Any of the item in a container the run can take from. */

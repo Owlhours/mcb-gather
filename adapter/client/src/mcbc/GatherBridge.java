@@ -19,36 +19,39 @@ import net.minecraft.world.item.Items;
 public final class GatherBridge {
     private GatherBridge() { }
 
-    /** The kinds of temporary block gathering gets 32 of (the first the build doesn't use). */
+    /** The kinds of temporary block gathering gets (the first the build doesn't use). */
     private static final String[] LOOSE = {"dirt", "cobblestone", "coarse_dirt"};
 
     /**
-     * What the build at {@code origin} still needs (as /mcbc build counts it), plus 32 temporary blocks; with
+     * What the build at {@code origin} still needs (as /mcbc build counts it), plus its temporary blocks ({@link #tempCount}); with
      * {@code lessSupply}, less what the supply containers are known to hold (without the base's storage; with it, the
      * run counts the supply containers itself). What the build leaves out ({@link mcb.build.LeftOut}) is not in it: blocks
-     * no player gets in survival, when none is carried, in a supply container or in {@code storage} (may be null).
+     * no player gets in survival, when none is carried, in a supply container or in {@code storage} (may be null), and {@code gaps}.
      */
-    public static Goal goal(Minecraft mc, Schem schem, BlockPos origin, boolean lessSupply, Storage storage) {
+    public static Goal goal(Minecraft mc, Schem schem, BlockPos origin, boolean lessSupply, Storage storage, Gaps gaps) {
         Job job = new Job(mc, "gather", schem, origin.getX(), origin.getY(), origin.getZ(), new ArrayList<>(), setup(java.util.Set.of(), 0));
         Map<Item, Integer> out = new LinkedHashMap<>();
+        gaps.into(job);
         SupplyStock.Stock supply = SupplyStock.stock(), stock = lessSupply ? supply : null;
+        job.grassStored = supply.count(net.minecraft.world.item.Items.GRASS_BLOCK)
+            + (storage == null ? 0 : storage.countOwn(net.minecraft.world.item.Items.GRASS_BLOCK));
         Preview.Plan plan = job.plan(i -> { Item it = mcb.mc.BlockFacts.item(i); return supply.count(it) > 0 || storage != null && storage.has(it); });
         for (var e : plan.need.entrySet()) {
             Item it = mcb.mc.BlockFacts.item(e.getKey());
             int n = e.getValue() - (stock == null ? 0 : stock.count(it));
             if (n > 0) out.merge(it, n, Integer::sum);
         }
+        java.util.Set<Item> build = new java.util.HashSet<>(out.keySet());
         addWorkTools(mc, plan.toolCells, supply, stock, storage, out);
-        mcb.build.Target work = job.work(mc.level);
         for (String l : LOOSE) {
             int def = StateInfo.defaultState(l);
-            if (mcb.build.Site.uses(work, def)) continue;
+            if (mcb.build.Site.uses(job.target, def) || l.equals("dirt") && job.grassText != null) continue;   // (grass cells built with dirt: dirt is one of the build's blocks then)
             Item it = mcb.mc.BlockFacts.item(StateInfo.item[def]);
-            out.merge(it, 32, Integer::sum);
+            out.merge(it, tempCount(schem), Integer::sum);
             break;
         }
         out.remove(Items.AIR);
-        return new Goal(out, plan.leftOut);
+        return new Goal(out, plan.leftOut, job.grassText, build, plan.toolCells[3] + plan.toolCells[4] > 0);
     }
 
     /** (MCB_TOOLWORK) The hoe and the shovel for the build's farmland and dirt paths ({@link mcb.gather.WorkTools}); none when a supply container has one. */
@@ -70,14 +73,40 @@ public final class GatherBridge {
     }
     private static Item toolItem(String id) { return net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.withDefaultNamespace(id)); }
 
-    /** Items to have before the build starts, and what the build leaves out (for the player; null: nothing). */
-    public record Goal(Map<Item, Integer> items, String leftOut) { }
+    /** Items to have before the build starts, what the build leaves out and which grass cells are built with dirt (for the player; null: nothing), which of the items it is made of, and whether soil there is still to be worked with a hoe or shovel. */
+    public record Goal(Map<Item, Integer> items, String leftOut, String grass, java.util.Set<Item> build, boolean tools) { }
+
+    /** What can't be had here: item -> how many, and why. */
+    public record Gaps(Map<Item, Integer> items, Map<Item, String> why) {
+        public Gaps() { this(new LinkedHashMap<>(), new java.util.HashMap<>()); }
+
+        void into(Job job) {
+            items.forEach((it, n) -> job.gaps.put(mcb.mc.BlockFacts.itemId(it), n));
+            why.forEach((it, w) -> job.gapWhy.put(mcb.mc.BlockFacts.itemId(it), w));
+        }
+
+        /** The player was shown at least this many of each. */
+        boolean within(Gaps shown) {
+            for (var e : items.entrySet()) if (e.getValue() > shown.items.getOrDefault(e.getKey(), 0)) return false;
+            return true;
+        }
+    }
+
+    /** -Dmcbc.gaps (MCBC_GAPS): what to do when some of a build can't be had. ask: show the list, and the same command again builds the rest;
+     *  yes: that, also when the list has grown since it was shown (tests); no: do not start. */
+    public static String gapsMode() { return System.getProperty("mcbc.gaps", System.getenv().getOrDefault("MCBC_GAPS", "ask")).toLowerCase(java.util.Locale.ROOT); }
+
+    /**
+     * How many temporary blocks this build needs: the one place the goal, the choice of the kind and the builder's start check take it from.
+     * -Dmcbc.tempCount=n: how many of them a dry run of this build had out at once (TempDryRun, the loose blocks); without it the same for every build.
+     */
+    public static int tempCount(Schem schem) { return mcb.gather.TempBlocks.toBring(Integer.getInteger("mcbc.tempCount", 0)); }
 
     /** The temporary-block kinds gathering may use for this build (dirt, cobblestone: those the build does not use). */
-    public static List<String> tempKinds(Schem schem) {
-        mcb.build.Target target = Job.work(new mcb.build.Target(schem), null);
+    public static List<String> tempKinds(Schem schem, boolean grassAsDirt) {
+        mcb.build.Target target = new mcb.build.Target(schem);
         List<String> out = new ArrayList<>();
-        for (String l : new String[] {"dirt", "cobblestone"}) if (!mcb.build.Site.uses(target, StateInfo.defaultState(l))) out.add(l);
+        for (String l : new String[] {"dirt", "cobblestone"}) if (!mcb.build.Site.uses(target, StateInfo.defaultState(l)) && !(grassAsDirt && l.equals("dirt"))) out.add(l);
         return out;
     }
 
@@ -95,7 +124,7 @@ public final class GatherBridge {
     // Baritone went round a mud square instead of across; a walk back over a
     // mangrove swamp's mud found no path. So no box goes on mud, and no walk-back cell either.)
 
-    static BlockPos openSite(Minecraft mc, Schem schem, BlockPos ahead) {
+    static BlockPos openSite(Minecraft mc, Schem schem, BlockPos ahead, mcb.gather.ChestGuard keepOff) {
         var level = mc.level;
         BlockPos best = null;
         double bd = Double.MAX_VALUE;
@@ -106,6 +135,7 @@ public final class GatherBridge {
                 double d = d0 + dy * dy * 4;
                 if (d >= bd) continue;
                 BlockPos o = ahead.offset(dx, dy, dz);
+                if (nearChest(keepOff, schem, o, ahead)) continue;
                 if (openAt(level, schem, o)) { best = o; bd = d; break; }
             }
         }
@@ -120,7 +150,7 @@ public final class GatherBridge {
      * cannot get at a block with no open face ("could not be cleared": all 7 wrong-cells failures of one test
      * series); a spot a few blocks away often has nothing in the way. Null if no origin qualifies.
      */
-    static BlockPos leastBlocks(Minecraft mc, Schem schem, BlockPos ahead) {
+    static BlockPos leastBlocks(Minecraft mc, Schem schem, BlockPos ahead, mcb.gather.ChestGuard keepOff) {
         var level = mc.level;
         BlockPos best = null;
         int bn = Integer.MAX_VALUE;
@@ -131,6 +161,7 @@ public final class GatherBridge {
             for (int dy = -3; dy <= 3; dy++) {
                 double d = d0 + dy * dy * 4;
                 BlockPos o = ahead.offset(dx, dy, dz);
+                if (nearChest(keepOff, schem, o, ahead)) continue;
                 int n = blocksIn(level, schem, o, d < bd ? bn : bn - 1, true);
                 if (n < 0) continue;
                 if (n < bn || d < bd) { best = o; bn = n; bd = d; }
@@ -225,16 +256,20 @@ public final class GatherBridge {
     }
 
     /** Starts the build now (no dry run); null if it started, else why not. {@code temp}: the temporary blocks it needs. */
-    public static String startBuild(Minecraft mc, String name, Schem schem, BlockPos origin, java.util.Set<Integer> keep, int temp) {
+    public static String startBuild(Minecraft mc, String name, Schem schem, BlockPos origin, java.util.Set<Integer> keep, int temp, Gaps gaps) {
         if (Driver.job != null) return "a build is running";
         Job job = new Job(mc, name, schem, origin.getX(), origin.getY(), origin.getZ(), new ArrayList<>(Driver.supplies), setup(keep, temp));
         if (job.layoutProblem != null) return job.layoutProblem;
+        gaps.into(job);
         if (job.plan().unloadedChunks > 0) return "parts of the site are not loaded";
         Driver.preview = null;
         Driver.job = job;
         job.start();
         return null;
     }
+
+    /** Gathered builds use dirt for grass blocks they can't have; -Dmcbc.grassDirt=off: only where the block above turns the grass to dirt anyway. */
+    static final boolean DIRT_FOR_GRASS = !"off".equals(System.getProperty("mcbc.grassDirt"));
 
     /** What else sets up the planner of a gathered build, after {@link #setup}'s own (bot thread, before anything is broken or placed). Empty by default. */
     public static final List<java.util.function.Consumer<mcb.bot.Builder>> BUILDER = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -255,8 +290,9 @@ public final class GatherBridge {
         // a gathered build passes only with every cell right (the 3 % per section passed a
         // 64-cell hut with a cell missing); the section count stays the builder judge's for reference
         boolean strict = true;
-        return new BuildSetup(temp, false, false, passes, strict, true, true, b -> {
+        return new BuildSetup(temp, false, false, passes, strict, true, DIRT_FOR_GRASS, true, true, b -> {
             b.keep.addAll(own);
+            b.grassDirtHere = true;
             b.strictSections = true;   // a gathered build must come out exactly: repair any bad cell
             // a gathered build clears the box once more after the late kinds (survival's MCB_LEFTCLEAR):
             // the clear before the build leaves cells it cannot reach from the ground (seen: dirt and stone at the foot of a
@@ -286,12 +322,26 @@ public final class GatherBridge {
         return j == null || j.builder == null ? null : j.builder.skipReasons;
     }
 
+    /** Goes on with the paused build after the gathering run fetched what it ran out of. */
+    public static void resumeBuild() { Job j = Driver.job; if (j != null && j.state == Job.State.PAUSED) j.resume(); }
+
+    /** The running build does without any more of this item. */
+    public static void goWithout(Item it) { Job j = Driver.job; if (j != null) j.doWithout.add(mcb.mc.BlockFacts.itemId(it)); }
+
+    /** The player took over while the build was paused. */
+    public static void holdBuild(String why) { Job j = Driver.job; if (j != null) j.hold(why); }
+
+    /** Ends a paused build (the shortfall could not be fetched). */
+    public static void stopBuild(String why) { Job j = Driver.job; if (j != null && j.state == Job.State.PAUSED) j.stop(why); }
+
     // ------------------------------------------------------------------------------------------------------- command
 
     /** The plan shown last (name, build origin, the /mcbc gather arguments) and when: the same call within 60 s starts it. */
     static String pendName, lastArgs;
     static BlockPos pendOrigin;
     static long pendMs;
+    /** What the plan shown last can't get. */
+    private static Gaps pendGaps = new Gaps();
     private static java.lang.ref.WeakReference<net.minecraft.client.multiplayer.ClientLevel> pendLevel = new java.lang.ref.WeakReference<>(null);
 
     /** The plan shown last is for this name, less than 60 s old, and for the world the player is in. */
@@ -311,17 +361,29 @@ public final class GatherBridge {
      */
     /** Without x y z: the nearest clear, level spot to the one ahead of the player (CLEAR_SITE), else the spot ahead. */
     static BlockPos aheadOpen(Minecraft mc, Schem schem) {
-        BlockPos origin = McbcMod.ahead(mc, schem);
-        if (!CLEAR_SITE) return origin;
-        BlockPos open = openSite(mc, schem, origin);
-        if (open == null) open = leastBlocks(mc, schem, origin);
-        return open != null ? open : origin;
+        pendAhead = McbcMod.ahead(mc, schem);
+        return site(mc, schem, pendAhead, mcb.gather.ChestGuard.NONE);
+    }
+
+    /** The spot ahead of the last plan without coordinates (the site is chosen again once the survey knows the chests). */
+    private static BlockPos pendAhead;
+
+    private static BlockPos site(Minecraft mc, Schem schem, BlockPos ahead, mcb.gather.ChestGuard keepOff) {
+        if (!CLEAR_SITE) return ahead;
+        BlockPos open = openSite(mc, schem, ahead, keepOff);
+        if (open == null) open = leastBlocks(mc, schem, ahead, keepOff);
+        return open != null ? open : ahead;
+    }
+
+    /** A box moved away from straight ahead does not go beside a container the survey could not reach. */
+    private static boolean nearChest(mcb.gather.ChestGuard g, Schem schem, BlockPos o, BlockPos ahead) {
+        return !o.equals(ahead) && g.meets(o.getX() - 1, o.getY() - 1, o.getZ() - 1, o.getX() + schem.sx, o.getY() + schem.sy, o.getZ() + schem.sz);
     }
 
     static int command(CommandContext<FabricClientCommandSource> c, String name, Schem schem, BlockPos fileOrigin) {
         Minecraft mc = c.getSource().getClient();
         if (Driver.job != null) return McbcMod.fail(c, "a build is running (" + Driver.job.name + "); /mcbc stop first");
-        if (GatherRun.current != null) return McbcMod.fail(c, "gathering is already running; /mcbc stop first");
+        if (GatherRun.current != null || mcbc.gather.NetherRun.running()) return McbcMod.fail(c, "gathering is already running; /mcbc stop first");
         String other = Hooks.other();
         if (other != null) return McbcMod.fail(c, other);
         schem = schem.keepingHeight();
@@ -352,7 +414,12 @@ public final class GatherBridge {
         pendName = null;
         GatherRun.Preview p = GatherRun.prepare(mc, name, schem, origin, GatherConfig.baseRadius > 0 ? Storage.last() : null);
         if (p.error() != null) return McbcMod.fail(c, p.error());
-        if (!p.plan().cannot().isEmpty()) return McbcMod.fail(c, "can't start: v1 can't get " + p.run().cannotText());
+        if (!p.run().cannotText().isEmpty()) return McbcMod.fail(c, "can't start: v1 can't get " + p.run().cannotText());
+        if (!gapsMode().equals("yes") && !p.run().gaps.within(pendGaps)) {
+            McbcMod.say(c, "More of it can't be had than when the plan was shown: here it is again.");
+            show(mc, name, schem, origin, args, GatherConfig.baseRadius > 0 ? Storage.last() : null);
+            return 1;
+        }
         p.run().start(mc);
         return 1;
     }
@@ -365,17 +432,24 @@ public final class GatherBridge {
     /** The plan in the chat; the same /mcbc gather within 60 s starts it. */
     static void show(Minecraft mc, String name, Schem schem, BlockPos origin, String args, Storage st) {
         if (mc.player == null) return;
+        if (args == null && st != null && pendAhead != null && nearChest(st.chestGuard(), schem, origin, pendAhead)) {
+            BlockPos was = origin;
+            origin = site(mc, schem, pendAhead, st.chestGuard());
+            McbcMod.event("the box moves from " + was.toShortString() + " to " + origin.toShortString() + ": it was beside a container the survey did not reach");
+        }
         GatherRun.Preview p = GatherRun.prepare(mc, name, schem, origin, st);
         if (p.error() != null) { say(mc, p.error()); return; }
         pendName = name;
         pendOrigin = origin;
         pendMs = System.currentTimeMillis();
         pendLevel = new java.lang.ref.WeakReference<>(mc.level);
+        pendGaps = p.run().gaps;
         lastArgs = args;
         say(mc, name + ": the box goes at " + origin.toShortString() + " (" + schem.sx + " x " + schem.sy + " x " + schem.sz + ").");
         StringBuilder need = new StringBuilder();
         for (var e : p.run().goal().entrySet()) need.append(need.length() == 0 ? "" : ", ").append(e.getValue()).append(' ').append(e.getKey());
         say(mc, "Needs (temporary blocks included): " + need + ".");
+        if (p.run().grassText != null) say(mc, p.run().grassText + ".");
         if (p.run().leftOut != null) say(mc, "Left out of the build: " + p.run().leftOut + "." + (Storage.unreadSupply(st) ? Preview.Plan.UNREAD : ""));
         if (st != null) {
             StringBuilder skip = new StringBuilder();
@@ -388,7 +462,9 @@ public final class GatherBridge {
         List<String> rest = GatherRun.restText(p.plan());
         if (!rest.isEmpty()) say(mc, "Still to get: " + String.join(", ", rest) + ".");
         else if (p.plan().cannot().isEmpty()) say(mc, "Nothing to gather" + (st == null ? "" : " from the world") + ".");
-        if (!p.plan().cannot().isEmpty()) say(mc, "Can't get this yet: " + p.run().cannotText() + ".");
-        say(mc, "Baritone does the walking and digging. Run the same /mcbc gather again within 60 s to start.");
+        if (!p.run().cannotText().isEmpty()) say(mc, "Can't get this yet: " + p.run().cannotText() + ".");
+        boolean gaps = !p.run().gaps.items().isEmpty();
+        say(mc, "Baritone does the walking and digging. Run the same /mcbc gather again within 60 s "
+            + (gaps ? "to build the rest without what is left out (nothing else is put in its place)." : "to start."));
     }
 }

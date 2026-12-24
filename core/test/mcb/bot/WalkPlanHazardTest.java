@@ -111,6 +111,19 @@ class WalkPlanHazardTest {
         assertEquals(3, WalkFollow.aim(l, 2, p::cuttable));
     }
 
+    /** (a portal in the Nether) */
+    @Test void aStateMarkedShutIsNoWayThrough() {
+        // two of it one over the other across a corridor 1 wide
+        WalkPlanTest.Edit e = (x, y, z, b) -> x == 10 && z == 0 && (y == 1 || y == 2) ? BUSH : (z != 0 || y > 2) && y >= 1 && y <= 6 ? S : b;
+        WalkPlan p = WalkPlanTest.world(e);
+        p.blocks = 0;
+        assertTrue(p.plan(0, 1, 0, 20, 1, 0, 0).arrives);
+        p.shut(BUSH);
+        WalkPlan.Leg l = p.plan(0, 1, 0, 20, 1, 0, 0);
+        assertTrue(l == null || !l.arrives);
+        assertTrue(StateInfo.walkThrough[BUSH], "the builder's table is as it was");
+    }
+
     // ---- powder snow
 
     /** Powder snow {@code deep} deep under the ground's surface (y = 0), within r of the middle. */

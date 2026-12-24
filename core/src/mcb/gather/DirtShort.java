@@ -9,7 +9,7 @@ import java.util.List;
 public final class DirtShort {
     private DirtShort() {}
 
-    /** Temporary blocks in the goal, and what the builder asks for before it starts. */
+    /** Temporary blocks in the goal, and what the builder asks for before it starts, where nobody has counted what the build needs. */
     public static final int COUNT = 32;
 
     /**
@@ -44,7 +44,7 @@ public final class DirtShort {
      * After a failed step. {@code item}: what the failed round gathered (null: it was not a gather). {@code tempNow}:
      * the temporary kind the run is on (null: not chosen). {@code sameFailures}: how often in a row this failure has
      * come, this time included. {@code dirtGoal}, {@code dirt}: the goal's dirt and the dirt carried. {@code temp}:
-     * what the builder asks for by now ({@link #COUNT}, or what an earlier {@link What#FEWER} said).
+     * what the builder asks for by now (the build's number, or what an earlier {@link What#FEWER} said).
      */
     public static After failedRound(String item, List<String> tempKinds, String tempNow, int sameFailures, int dirtGoal, int dirt, int temp) {
         boolean dirtRound = "dirt".equals(item) && !"cobblestone".equals(tempNow) && tempKinds != null;

@@ -24,6 +24,15 @@ public final class WalkHome {
                 && Math.hypot(dx, dz) <= 6 && sinceGain > STUCK_TICKS;
     }
 
+    /**
+     * The blocks to gather before going up to a raised home: the pillar's height under the home cell, or the climb from
+     * where the bot stands now if that is more (at most 40), and 3 to spare. (Seen: a box 17 over
+     * the gathering ground took 13 dirt more than the 4-9 measured under the home.)
+     */
+    public static int pillarSlack(int pillarHeight, int botY, int homeY) {
+        return Math.max(pillarHeight, Math.max(0, Math.min(40, homeY - botY))) + 3;
+    }
+
     /** A walk that got no closer is dropped and asked for again, at most once per {@link #STUCK_TICKS}. */
     public static boolean repathDue(boolean atHome, int sinceGain, int sinceRepath) {
         return !atHome && sinceGain > STUCK_TICKS && sinceRepath > STUCK_TICKS;

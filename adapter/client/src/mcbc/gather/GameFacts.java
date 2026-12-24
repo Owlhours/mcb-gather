@@ -32,8 +32,14 @@ import net.minecraft.world.level.block.state.BlockState;
  */
 public final class GameFacts {
     final Planner planner;
+    /** The same with blaze rods to be had: only to count them ({@link mcb.gather.BlazeRods}). Null until {@link #read} is through. */
+    Planner withRods;
     /** The game's recipe for each planner recipe id. */
     final Map<String, net.minecraft.world.item.crafting.Recipe<?>> recipes = new HashMap<>();
+
+    /** What the planner was made of: the recovery rules plan without some of it (Recover). */
+    List<Recipe> list;
+    Map<String, Integer> fuel;
 
     private GameFacts(Planner planner) { this.planner = planner; }
 
@@ -53,7 +59,15 @@ public final class GameFacts {
     }
 
     /** Null with {@code why[0]} set when the game's recipes can't be read here. */
-    static GameFacts read(Minecraft mc, String[] why) {
+    static GameFacts read(Minecraft mc, String[] why) { return read(mc, why, Boolean.getBoolean("mcbc.obsidian")); }
+
+    /** {@code obsidian}: plans may make it on a lava pool. Off for builds until the player says otherwise (-Dmcbc.obsidian=true); a portal's kit may. */
+    static GameFacts read(Minecraft mc, String[] why, boolean obsidian) { return read(mc, why, obsidian, false); }
+
+    /** For a run in the Nether: what is dug there, and nothing of the overworld's. Nothing of it by a recipe (magma blocks of magma cream carried): the run only digs. */
+    static GameFacts nether(Minecraft mc, String[] why) { return read(mc, why, false, true); }
+
+    private static GameFacts read(Minecraft mc, String[] why, boolean obsidian, boolean nether) {
         var server = mc.getSingleplayerServer();
         if (server == null) {
             why[0] = "gathering reads the recipes from the game's own server, so it works in singleplayer worlds only for now";
@@ -91,7 +105,7 @@ public final class GameFacts {
         }
         // the tool each natural block needs for its drop, as the game decides it
         Map<String, List<String>> toolsFor = new HashMap<>();
-        for (Sources.Natural n : Sources.NATURAL) {
+        for (Sources.Natural n : nether ? Sources.NETHER : Sources.NATURAL) {
             Block b = block(n.block());
             if (b == null) continue;
             BlockState st = b.defaultBlockState();
@@ -103,7 +117,12 @@ public final class GameFacts {
         Map<String, Integer> fuel = new LinkedHashMap<>();
         var fv = mc.level.fuelValues();
         for (Item it : fv.fuelItems()) fuel.put(id(it), fv.burnDuration(new ItemStack(it)));
-        GameFacts facts = new GameFacts(new Planner(list, Sources.sources(toolsFor), fuel));
+        Map<String, mcb.gather.Source> sources = new LinkedHashMap<>(nether ? Sources.nether(toolsFor) : Sources.sources(toolsFor));
+        if (!obsidian) sources.remove(Planner.OBSIDIAN);
+        if (nether) list.removeIf(r -> sources.containsKey(r.output()));
+        GameFacts facts = new GameFacts(new Planner(list, sources, fuel));
+        facts.list = list; facts.fuel = fuel;
+        facts.withRods = new Planner(list, mcb.gather.BlazeRods.with(sources), fuel);
         String dump = System.getProperty("mcbc.gatherDump");
         if (dump != null) {
             // (debugging) the planner's whole input, one line each: R id station output count ticks slot;slot (options a,b) / T block tools / F item ticks

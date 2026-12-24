@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
 class ToolWorkGoalTest {
     static final BlockPos AT = new BlockPos(5, 64, 5);
 
-    /** Farmland with wheat, a dirt path under air, grass under stone; grass under air. */
+    /** Farmland with wheat, a dirt path under air, grass under stone; grass under air (both grass cells are built with dirt: GrassSpread). */
     static Schem farm() {
         BlockState[] cells = {Blocks.FARMLAND.defaultBlockState(), Blocks.DIRT_PATH.defaultBlockState(), Blocks.GRASS_BLOCK.defaultBlockState(), Blocks.GRASS_BLOCK.defaultBlockState(),
             Blocks.WHEAT.defaultBlockState(), Blocks.AIR.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.AIR.defaultBlockState()};
@@ -33,13 +33,13 @@ class ToolWorkGoalTest {
 
     static Map<String, Integer> goal(Client c) {
         Map<String, Integer> out = new HashMap<>();
-        for (Map.Entry<Item, Integer> e : GatherBridge.goal(c.mc(), farm(), AT, false, null).items().entrySet()) out.put(BuiltInRegistries.ITEM.getKey(e.getKey()).getPath(), e.getValue());
+        for (Map.Entry<Item, Integer> e : GatherBridge.goal(c.mc(), farm(), AT, false, null, new GatherBridge.Gaps()).items().entrySet()) out.put(BuiltInRegistries.ITEM.getKey(e.getKey()).getPath(), e.getValue());
         return out;
     }
 
     @Test void dirtAndToolsAreAskedFor() {
-        assertEquals(Map.of("dirt", 3, "wheat_seeds", 1, "stone", 1, "grass_block", 1, "stone_hoe", 2, "stone_shovel", 2, "cobblestone", 32), goal(new Client()));
-        assertEquals(List.of("cobblestone"), GatherBridge.tempKinds(farm()));   // (dirt is the build's)
+        assertEquals(Map.of("dirt", 3, "grass_block", 1, "wheat_seeds", 1, "stone", 1, "stone_hoe", 2, "stone_shovel", 2, "cobblestone", 32), goal(new Client()));   // (no grass near: one real block to start from)
+        assertEquals(List.of("cobblestone"), GatherBridge.tempKinds(farm(), false));   // (dirt is the build's)
     }
 
     /** Grass and dirt that stand in the box already: the covered grass stays, the soil only needs the tool. */
@@ -47,9 +47,31 @@ class ToolWorkGoalTest {
         Client c = new Client();
         c.put(AT, Blocks.DIRT.defaultBlockState());
         c.put(AT.east(2), Blocks.GRASS_BLOCK.defaultBlockState());
-        assertEquals(Map.of("dirt", 1, "wheat_seeds", 1, "stone", 1, "grass_block", 1, "stone_hoe", 2, "stone_shovel", 2, "cobblestone", 32), goal(c));
+        assertEquals(Map.of("dirt", 1, "grass_block", 1, "wheat_seeds", 1, "stone", 1, "stone_hoe", 2, "stone_shovel", 2, "cobblestone", 32), goal(c));
         Job job = new Job(c.mc(), "farm", farm(), AT.getX(), AT.getY(), AT.getZ(), List.of(), GatherBridge.setup(java.util.Set.of(), 0));
         assertEquals(List.of(), job.plan(i -> false).toBreak);
+    }
+
+    /** The grass block to start from can't be had: no cell is left out for it, dirt goes in and the text says where grass is wanted. */
+    @Test void dirtWhereTheOneGrassBlockCannotBeHad() {
+        GatherBridge.Gaps gaps = new GatherBridge.Gaps();
+        gaps.items().put(Items.GRASS_BLOCK, 1);
+        GatherBridge.Goal g = GatherBridge.goal(new Client().mc(), farm(), AT, false, null, gaps);
+        assertEquals(4, g.items().get(Items.DIRT));
+        assertFalse(g.items().containsKey(Items.GRASS_BLOCK));
+        assertNull(g.leftOut());
+        assertTrue(g.grass().contains("one grass block"), g.grass());
+    }
+
+    /** Only the hoe's work is left of the farm: that is something to build, whatever else can't be had. */
+    @Test void soilToWorkIsSomethingToBuild() {
+        Client c = new Client();
+        Schem s = new Schem(1, 1, 1, new char[] {(char) Block.getId(Blocks.FARMLAND.defaultBlockState())});
+        c.put(AT, Blocks.DIRT.defaultBlockState());
+        GatherBridge.Goal g = GatherBridge.goal(c.mc(), s, AT, false, null, new GatherBridge.Gaps());
+        assertTrue(g.build().isEmpty() && g.tools(), g.toString());
+        c.put(AT, Blocks.FARMLAND.defaultBlockState());
+        assertFalse(GatherBridge.goal(c.mc(), s, AT, false, null, new GatherBridge.Gaps()).tools());
     }
 
     @Test void aHoeCarriedIsUsed() {

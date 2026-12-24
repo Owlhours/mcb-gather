@@ -345,7 +345,7 @@ class MinePlanTest {
 
     @Test void theWallsOfItsOwnHoleCountBelowTheFarLimit() {
         MinePlan m = world((x, y, z, b) -> x == 0 && z == 0 && y >= -5 ? SimplePalette.AIR : b);
-        m.minY = -7; m.farMinY = -2; m.ownHole = true;
+        m.minY = -7; m.farMinY = -2; m.ownCell = (x, y, z) -> true;
         MinePlan.Target t = m.find(0, -5, 0, STONE, null);
         assertNotNull(t);
         assertTrue(Math.abs(t.bx) <= 1 && Math.abs(t.bz) <= 1, "a wall of the hole");
@@ -426,7 +426,7 @@ class MinePlanTest {
         java.util.HashSet<Long> gone = new java.util.HashSet<>(), floors = new java.util.HashSet<>();
         WalkPlan.World w = (x, y, z) -> gone.contains(at(x, y, z)) ? SimplePalette.AIR : soilAt(y);
         MinePlan m = new MinePlan(w, new WalkPlan(w));
-        m.minY = -7; m.farMinY = -2;   // (ownHole: set once it dug, as OwnMine does)
+        m.minY = -7; m.farMinY = -2;   // (ownCell: the cells it opened, as OwnMine does)
         MinePlan.Skip keep = (x, y, z) -> keepFloors && floors.contains(at(x, y, z));
         int px = 0, py = 1, pz = 0;
         for (int k = 0; k < 25; k++) {
@@ -436,7 +436,7 @@ class MinePlanTest {
             assertNotNull(b, "stone " + k);
             MinePlan.Tunnel t = m.tunnelPath(px, py, pz, b[0], b[1], b[2], NATURAL, keep);
             assertNotNull(t, "stairs to stone " + k + " from " + px + "," + py + "," + pz + " to " + b[0] + "," + b[1] + "," + b[2]);
-            m.ownHole = true;
+            m.ownCell = (x, y, z) -> true;
             for (int[] c : t.floors()) floors.add(at(c[0], c[1], c[2]));
             for (int d = 0; d < t.digCount; d++) gone.add(at(t.dig[3 * d], t.dig[3 * d + 1], t.dig[3 * d + 2]));
             gone.add(at(b[0], b[1], b[2]));
@@ -527,5 +527,40 @@ class MinePlanTest {
         t = m.find(0, 1, 0, DIRT, null);
         assertNotNull(t, m.lastWhy);
         assertEquals(7, t.bx);
+    }
+
+    @Test void aOneStepStaircaseDoesNotLetItFollowStonesDownARavine() {
+        // Seen: two staircases of one step, then exposed stones 5 down a ravine from cells it had not dug, into water
+        Edit ravine = (x, y, z, b) -> x <= 1 ? (y <= 0 ? SimplePalette.DIRT : SimplePalette.AIR)   // (no stone but the ravine's: it has to choose)
+            : y == 1 - x && z == 0 ? SimplePalette.STONE : y <= -x ? SimplePalette.DIRT : SimplePalette.AIR;
+        java.util.HashSet<Long> gone = new java.util.HashSet<>();
+        WalkPlan.World w = (x, y, z) -> gone.contains(at(x, y, z)) ? SimplePalette.AIR : ravine.at(x, y, z, 0);
+        MinePlan m = new MinePlan(w, new WalkPlan(w));
+        MineStep ms = new MineStep();
+        ms.newRun(); ms.begin(1);
+        MinePlan.Tunnel one = new MinePlan.Tunnel();
+        one.steps = 1; one.feet = new int[] {0, 1, 0, 1, 0, 0}; one.dig = new int[] {1, 0, 0};
+        ms.stairs(one, 0, 1, 0); ms.broke(1, 0, 0); ms.stepDone(); gone.add(at(1, 0, 0));
+        assertTrue(ms.isOwn(1, 0, 0));
+        m.minY = ms.lowest(true); m.farMinY = ms.lowestFar(); m.ownCell = ms::isOwn;
+        int px = 1, py = 0, pz = 0, lowestNatural = 1, taken = 0;
+        for (int k = 0; k < 25; k++) {
+            MinePlan.Target t = m.find(px, py, pz, STONE, null);
+            if (t == null) break;
+            taken++;
+            if (!ms.isOwn(t.sx, t.sy, t.sz)) lowestNatural = Math.min(lowestNatural, t.by);
+            gone.add(at(t.bx, t.by, t.bz)); ms.broke(t.bx, t.by, t.bz); px = t.sx; py = t.sy; pz = t.sz;
+        }
+        assertTrue(lowestNatural >= -2, "from a cell it did not dig it takes nothing more than 3 below the start: " + lowestNatural);
+        assertTrue(taken > 0, "it does take the stones near the top");
+    }
+
+    @Test void doesNotLeaveItsHoleForADeepBlockFurtherOff() {
+        Edit hall = (x, y, z, b) -> y <= -6 ? SimplePalette.DIRT : y >= 1 ? SimplePalette.AIR : x == 6 && z == 0 && y == -5 ? SimplePalette.STONE : SimplePalette.AIR;
+        WalkPlan.World w = (x, y, z) -> hall.at(x, y, z, 0);
+        MinePlan m = new MinePlan(w, new WalkPlan(w));
+        m.minY = -7; m.farMinY = -2; m.ownCell = (x, y, z) -> true;
+        assertNull(m.find(0, -5, 0, STONE, null), "6 off, 4 below the limit");
+        assertNotNull(m.find(3, -5, 0, STONE, null), "3 off: a wall of its hole");
     }
 }

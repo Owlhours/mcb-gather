@@ -66,6 +66,22 @@ class TreeScanTest {
         for (TreeScan.Trunk t : found) assertEquals(at.getY(), t.pos().getY(), t + " stands on " + TestServer.level().getBlockState(t.pos().below()).getBlock());
     }
 
+    /** (-Dmcbc.webs) Webs deep in the rock are found, one place a chunk; under the sea they are left out (seen: 20 dives, no web). */
+    @Test
+    void websAreFoundUnderLandAndNotUnderWater() {
+        Minecraft mc = TestClient.install(true);
+        ServerLevel l = TestServer.level();
+        BlockPos at = new BlockPos(1304, ground(l, 1304, 1000), 1000), web = at.below(3);
+        l.setBlock(web, Blocks.COBWEB.defaultBlockState(), 2);
+        l.setBlock(web.east(), Blocks.COBWEB.defaultBlockState(), 2);
+        assertTrue(TreeScan.available(mc, List.of(Blocks.COBWEB)));
+        List<TreeScan.Trunk> found = scan(mc, Blocks.COBWEB, at);
+        assertEquals(1, found.size(), found.toString());
+        assertEquals(web, found.get(0).pos());
+        for (int dx = 0; dx <= 1; dx++) l.setBlock(at.offset(dx, 1, 0), Blocks.WATER.defaultBlockState(), 2);
+        assertTrue(scan(mc, Blocks.COBWEB, at).isEmpty());
+    }
+
     /** (a log hanging in the air over a vine: the least of it) */
     @Test
     void aLogOverAVineHangsInTheAir() {

@@ -58,8 +58,14 @@ public final class TreeScan {
     /** Whether trunks can be looked up in this game: singleplayer, in the overworld (the world looked at), and the blocks are logs. */
     public static boolean available(Minecraft mc, List<Block> blocks) {
         if (!enabled || mc.getSingleplayerServer() == null || !SeedMap.overworld(mc) || blocks.isEmpty()) return false;
+        if (webs(blocks)) return true;
         for (Block b : blocks) if (!b.defaultBlockState().is(BlockTags.LOGS)) return false;
         return true;
+    }
+
+    /** (asked for only with -Dmcbc.webs=on) Cobwebs are looked up the same way: they hang in mineshafts, which no biome tells, so in every chunk out to {@link #RADIUS}. */
+    static boolean webs(java.util.Collection<Block> blocks) {
+        return blocks.size() == 1 && blocks.contains(net.minecraft.world.level.block.Blocks.COBWEB);
     }
 
     /**
@@ -75,7 +81,7 @@ public final class TreeScan {
         List<String> ids = new ArrayList<>();
         for (Block b : blocks) ids.add(net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(b).getPath());
         Predicate<int[]> grows = SeedMap.biomeFilter(mc, ids);   // null = no biome knowledge: every chunk, smaller radius
-        int radius = grows == null ? RADIUS_NO_BIOMES : RADIUS;
+        int radius = grows == null && !webs(blocks) ? RADIUS_NO_BIOMES : RADIUS;
         Set<BlockPos> skipCopy = new HashSet<>(skip);
         // the candidate chunks, nearest first (biome sampling off the client thread)
         return mcbc.StepHold.track(CompletableFuture.supplyAsync(() -> chunks(from, radius, grows), SeedMap.POOL)
@@ -187,6 +193,7 @@ public final class TreeScan {
             ChunkPos cp = c.getPos();
             BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
             int minY = level.getMinY();
+            if (webs(want)) { readWebs(c, q, minY); return; }
             for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
                 int x = cp.getMinBlockX() + lx, z = cp.getMinBlockZ() + lz;
                 int top = c.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz);
@@ -205,9 +212,32 @@ public final class TreeScan {
             }
         }
 
+        /** Server thread: the web of this chunk that is best to get to (one is enough: where one hangs there are more, and Baritone sees those). */
+        void readWebs(LevelChunk c, BlockPos.MutableBlockPos q, int minY) {
+            ChunkPos cp = c.getPos();
+            Trunk best = null;
+            for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
+                int x = cp.getMinBlockX() + lx, z = cp.getMinBlockZ() + lz, top = c.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz);
+                // (a mineshaft under the sea: 20 dives at its webs, each called off for want of air) the way down would start in water
+                if (!c.getBlockState(q.set(x, top, z)).getFluidState().isEmpty()) continue;
+                for (int y = top; y > minY; y--) {
+                    if (!want.contains(c.getBlockState(q.set(x, y, z)).getBlock())) continue;
+                    Trunk t = new Trunk(q.immutable(), (int) Math.hypot(x - from.getX(), z - from.getZ()), Math.abs(y - from.getY()), false);
+                    if ((best == null || t.score() < best.score()) && takes(t.pos())) best = t;
+                }
+            }
+            if (best != null) found.add(best);
+        }
+
+        /** Neither in the base nor one of those to skip. */
+        boolean takes(BlockPos p) {
+            if (keepOut != null && keepOut.test(p)) return false;
+            for (BlockPos s : skip) if (s.distManhattan(p) <= 2) return false;
+            return true;
+        }
+
         void add(LevelChunk c, BlockPos base) {
-            if (keepOut != null && keepOut.test(base)) return;
-            for (BlockPos s : skip) if (s.distManhattan(base) <= 2) return;
+            if (!takes(base)) return;
             // dry = a cell beside the foot of the trunk (at its level or one up) a player can stand in: no water in it
             // or under it, nothing solid in it, solid ground under it. Wet = none of those, and water there (not a bush's leaves all round, or a bump in the ground)
             boolean dry = false, water = false;

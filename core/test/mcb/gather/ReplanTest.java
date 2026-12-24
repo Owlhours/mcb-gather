@@ -111,7 +111,7 @@ class ReplanTest {
     @Test void afterAFailedDirtRoundNoMoreDirtIsGathered() {
         for (int[] c : new int[][] {{0, 12}, {22, 12}, {22, 34}}) {
             int slack = c[0];
-            TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), s -> { });
+            TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), 32, s -> { });
             Map<String, Integer> goal = m("dirt", 32 + slack), have = m("dirt", c[1], "wooden_pickaxe", 1);
             assertTrue(gathered(planner().plan(t.goal(goal, have, FOREST, false), have, Set.of(), FOREST)).containsKey("dirt"), "(control) dirt first");
             assertTrue(t.dirtFailed());
@@ -123,7 +123,7 @@ class ReplanTest {
 
     /** "the build's temporary kind beyond its need": in a desert that is cobblestone, not dirt that is not there. */
     @Test void aRaisedHomesPillarIsOfTheTemporaryKindInUse() {
-        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), s -> { });
+        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), 32, s -> { });
         Map<String, Integer> goal = m("dirt", 32), have = m("cobblestone", 32);
         assertEquals(m("cobblestone", 32), t.goal(goal, have, Set.of("sand", "stone"), false), "(control) no dirt near");
         assertEquals("cobblestone", t.pillarKind(goal, have, 13), "the kind gathered for the pillar");
@@ -152,7 +152,7 @@ class ReplanTest {
     }
 
     @Test void dirtCarriedAgainIsTheTemporaryKindAgain() {
-        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), s -> { });
+        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), 32, s -> { });
         Map<String, Integer> goal = m("dirt", 32);
         t.goal(goal, m("cobblestone", 1), Set.of("stone"), false);
         assertEquals("cobblestone", t.pillarKind(goal, m("cobblestone", 1), 13), "(control) no dirt near");
@@ -162,14 +162,14 @@ class ReplanTest {
     }
 
     @Test void dirtCarriedCountsAfterAFailedRoundToo() {
-        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), s -> { });
+        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), 32, s -> { });
         Map<String, Integer> goal = m("dirt", 54), have = m("dirt", 54, "wooden_pickaxe", 1);
         assertTrue(t.dirtFailed());
         assertEquals(Map.of(), gathered(planner().plan(t.goal(goal, have, FOREST, false), have, Set.of(), FOREST)));
     }
 
     @Test void whatIsSpareIsThePillar() {
-        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), s -> { });
+        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), 32, s -> { });
         Map<String, Integer> goal = m("dirt", 32);
         t.goal(goal, m("cobblestone", 60), Set.of("sand"), false);
         assertEquals("cobblestone", t.pillarKind(goal, m("dirt", 32, "cobblestone", 60), 13), "no dirt near, 60 cobblestone spare");
@@ -179,11 +179,29 @@ class ReplanTest {
 
     @Test void aFewSpareBlocksOfTheOtherKindAreNoPillar() {
         // the way up puts down the dirt first, whatever the list says: the other kind will do only when the build can have it instead
-        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), s -> { });
+        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), 32, s -> { });
         Map<String, Integer> goal = m("dirt", 32), have = m("dirt", 32, "cobblestone", 20);
         t.goal(goal, have, FOREST, false);
         assertEquals("dirt", t.pillarKind(goal, have, 13));
         t.goal(goal, m("cobblestone", 20), Set.of("sand"), false);
         assertEquals("cobblestone", t.pillarKind(goal, m("dirt", 28, "cobblestone", 20), 13), "28 dirt are not the build's 32");
+    }
+
+    @Test void asManyTemporaryBlocksAsTheBuildNeeds() {
+        // a big build that needs 200: with 40 dirt carried they are not all there yet, and in a desert all 200 become cobblestone
+        TempBlocks t = new TempBlocks(List.of("dirt", "cobblestone"), 200, s -> { });
+        Map<String, Integer> goal = m("oak_planks", 9, "dirt", 200 + 7);   // (7 for farmland)
+        assertEquals(m("oak_planks", 9, "dirt", 7, "cobblestone", 200), t.goal(goal, m("dirt", 40), Set.of("sand"), false));
+        assertEquals(goal, t.goal(goal, m("dirt", 200), Set.of("sand"), false), "enough dirt is there");
+        assertTrue(t.dirtFailed());
+        assertEquals(m("oak_planks", 9, "cobblestone", 207), t.goal(goal, m("dirt", 40), Set.of("dirt"), false), "40 dirt are not enough for the build");
+    }
+
+    @Test void twiceTheDryRunsCountAndTwoButNeverFewerThanBefore() {
+        assertEquals(32, TempBlocks.toBring(0));
+        assertEquals(32, TempBlocks.toBring(6));
+        assertEquals(42, TempBlocks.toBring(20));
+        // b2parity's six builds, loose blocks only: {dry run, real need}
+        for (int[] b : new int[][] {{6, 6}, {1, 1}, {52, 42}, {18, 15}, {0, 0}, {20, 38}}) assertTrue(TempBlocks.toBring(b[0]) >= b[1], b[1] + " needed");
     }
 }

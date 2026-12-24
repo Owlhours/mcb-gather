@@ -18,8 +18,8 @@ final class GatherRules {
             if (mc.level == null) return "air";
             return net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(mc.level.getBlockState(new BlockPos(x, y, z)).getBlock()).getPath();
         }
-        @Override public boolean guarded(int x, int y, int z) { BaseGuard g = BaseGuard.active(); return g != null && (g.everywhere || g.inBase(x, y, z)); }   // (as BaseGuard.allowsBreak: the guard's height range)
-        @Override public boolean inBuild(int x, int y, int z) { return false; }   // (the walker never digs in the box: its legs end beside it)
+        @Override public boolean guarded(int x, int y, int z) { return BaseGuard.refusesBreak(new BlockPos(x, y, z)); }   // (what BaseGuard.allowsBreak refuses: the base's height range, a standing build, what is built beside an unreached container)
+        @Override public boolean inBuild(int x, int y, int z) { return false; }   // (ofBuild asks the schematic itself)
     }, null);
 
     /** May the block at (x,y,z) be broken by the walker? The rule, plus: not liquid, breakable. */
@@ -29,7 +29,16 @@ final class GatherRules {
         BlockPos p = new BlockPos(x, y, z);
         BlockState s = mc.level.getBlockState(p);
         if (!s.getFluidState().isEmpty() || s.getDestroySpeed(mc.level, p) < 0) return false;
-        return RULE.mayBreak(x, y, z);
+        return !ofBuild(x, y, z, s) && RULE.mayBreak(x, y, z);
+    }
+
+    /** A block of the running gather's build that stands already, where the schematic wants it: its walls are no way through. */
+    private static boolean ofBuild(int x, int y, int z, BlockState s) {
+        GatherRun r = GatherRun.current;
+        if (r == null || r.schem == null || r.origin == null) return false;
+        int bx = x - r.origin.getX(), by = y - r.origin.getY(), bz = z - r.origin.getZ();
+        if (bx < 0 || by < 0 || bz < 0 || bx >= r.schem.sx || by >= r.schem.sy || bz >= r.schem.sz) return false;
+        return net.minecraft.world.level.block.Block.stateById(r.schem.ids[r.schem.index(bx, by, bz)]).is(s.getBlock());
     }
 
     private static int logged;
@@ -39,9 +48,17 @@ final class GatherRules {
     }
 
     static int mineTicks(int x, int y, int z) {
+        int t = plainTicks(x, y, z);
+        // (natural ground beside an unreached container: only when there is no other way)
+        return t > 0 && BaseGuard.chestCovers(x, y, z) ? t * 100 : t;
+    }
+
+    private static int plainTicks(int x, int y, int z) {
         if (!mayBreak(x, y, z)) {
             BaseGuard g = BaseGuard.active();
-            return refuse(String.valueOf(RULE.why(x, y, z)), x, y, z);
+            Minecraft m = Minecraft.getInstance();
+            boolean own = m.level != null && ofBuild(x, y, z, m.level.getBlockState(new BlockPos(x, y, z)));
+            return refuse(own ? "part of the build" : String.valueOf(RULE.why(x, y, z)), x, y, z);
         }
         Minecraft mc = Minecraft.getInstance();
         BlockPos p = new BlockPos(x, y, z);

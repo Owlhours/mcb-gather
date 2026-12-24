@@ -14,6 +14,7 @@ import mcb.gather.StepOpts;
 import mcb.mc.GameStates;
 import mcb.schem.Schem;
 import mcbc.gather.GatherRun;
+import mcbc.gather.NetherRun;
 import mcbc.gather.SeedMap;
 import mcbc.record.Recorder;
 import net.fabricmc.api.ClientModInitializer;
@@ -23,7 +24,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 
 /** Gathering's client entrypoint, after the builder's: hangs gathering into the builder ({@link Hooks}) and adds
- *  /mcbc gather, base and seed. */
+ *  /mcbc gather, nether, base and seed. */
 public final class GatherMod implements ClientModInitializer {
     /** The step clock is on (test client): the bot's rules then go by the game's ticks. */
     private static final boolean STEP = StepOpts.stepMode(System.getProperty("mcbc.clientRate"), System.getenv("MCBC_CLIENT_RATE"));
@@ -48,17 +49,20 @@ public final class GatherMod implements ClientModInitializer {
         };
         GameTime.byTicks = mc -> STEP && mc.getSingleplayerServer() != null;
         Hooks.TICK.add(GatherRun::tick);
+        Hooks.TICK.add(NetherRun::tick);
         Hooks.TICK.add(Recorder::clientTick);
         Hooks.EVENTS.add(m -> Recorder.event("mcbc", m));
+        Hooks.MOUSE.add(GatherRun::ownerMouse);
         Hooks.HOLDERS.add(new Run());
     }
 
-    /** The gathering run, as the builder sees it. */
+    /** The gathering run and the trip to the Nether, as the builder sees it. */
     private static final class Run implements Hooks.Holder {
-        @Override public String busy() { return GatherBridge.gathering() ? "gathering for a build is running" : null; }
+        @Override public String busy() { return GatherBridge.gathering() ? "gathering for a build is running" : NetherRun.running() ? "a nether run is going" : null; }
 
         @Override public boolean pause(Minecraft mc, String why) {
             GatherRun g = GatherRun.current;
+            if (g != null && g.walkingBack() && McbcPort.pauseReason() != null) { GatherBridge.holdBuild(why); return true; }   // (pressed at a walking bot: stop it)
             if (g == null || g.state() != GatherRun.State.RUNNING) return false;
             g.pause(mc, why);
             return true;
@@ -72,6 +76,8 @@ public final class GatherMod implements ClientModInitializer {
         }
 
         @Override public boolean stop(Minecraft mc, String why) {
+            NetherRun n = NetherRun.current;
+            if (n != null) { n.stop(mc, why); return true; }
             GatherRun g = GatherRun.current;
             if (g == null) return false;
             g.stop(mc, why);
@@ -88,6 +94,16 @@ public final class GatherMod implements ClientModInitializer {
                     .executes(c -> gather(c, null))
                     .then(argument("x", IntegerArgumentType.integer()).then(argument("y", IntegerArgumentType.integer()).then(argument("z", IntegerArgumentType.integer())
                         .executes(c -> gather(c, new BlockPos(IntegerArgumentType.getInteger(c, "x"), IntegerArgumentType.getInteger(c, "y"), IntegerArgumentType.getInteger(c, "z")))))))))
+            .then(literal("nether")
+                .then(literal("portal").executes(c -> nether(c, NetherRun.Mode.PORTAL)))
+                .then(literal("secure").executes(c -> nether(c, NetherRun.Mode.SECURE)))
+                .then(literal("return").executes(c -> nether(c, NetherRun.Mode.RETURN)))
+                .then(literal("gather").then(argument("item", StringArgumentType.string())
+                    .suggests((c, b) -> { mcb.gather.Sources.NETHER.stream().map(mcb.gather.Sources.Natural::drops).distinct().forEach(b::suggest); return b.buildFuture(); })
+                    .then(argument("count", IntegerArgumentType.integer(1, 1024)).executes(c ->
+                        told(c, NetherRun.gather(c.getSource().getClient(), StringArgumentType.getString(c, "item"), IntegerArgumentType.getInteger(c, "count")))))))
+                .then(literal("blazes").executes(c -> blazes(c, Integer.getInteger("mcbc.rods", 10)))
+                    .then(argument("rods", IntegerArgumentType.integer(1, 256)).executes(c -> blazes(c, IntegerArgumentType.getInteger(c, "rods"))))))
             .then(literal("base")
                 .executes(c -> { McbcMod.say(c, GatherConfig.baseRadius > 0 ? "gathering uses the containers within " + GatherConfig.baseRadius + " blocks of where /mcbc gather is run (/mcbc base <blocks>, 0 = off)" : "gathering uses no base containers (/mcbc base <blocks> to turn it on)"); return 1; })
                 .then(argument("radius", IntegerArgumentType.integer(0, 128)).executes(c -> {
@@ -101,6 +117,15 @@ public final class GatherMod implements ClientModInitializer {
                 .then(literal("world").executes(c -> { SeedMap.manualSeed = null; McbcMod.say(c, SeedMap.describe(c.getSource().getClient())); return 1; }))
                 .then(argument("seed", LongArgumentType.longArg()).executes(c -> { SeedMap.manualSeed = LongArgumentType.getLong(c, "seed"); McbcMod.say(c, SeedMap.describe(c.getSource().getClient())); return 1; }))));
     }
+
+    /** Blaze rods from the spawner next to the player, out of a room built round it. */
+    private static int blazes(CommandContext<FabricClientCommandSource> c, int rods) { return told(c, NetherRun.startBlazes(c.getSource().getClient(), rods)); }
+
+    /** A nether portal from what is carried, through it, and back or closed in on the other side. */
+    private static int nether(CommandContext<FabricClientCommandSource> c, NetherRun.Mode mode) { return told(c, NetherRun.start(c.getSource().getClient(), mode)); }
+
+    /** {@code why}: why it did not start; null when it did. */
+    private static int told(CommandContext<FabricClientCommandSource> c, String why) { return why == null ? 1 : McbcMod.fail(c, why); }
 
     private static int gather(CommandContext<FabricClientCommandSource> c, BlockPos origin) {
         String name = StringArgumentType.getString(c, "name");

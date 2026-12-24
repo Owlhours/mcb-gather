@@ -64,7 +64,10 @@ public final class Sources {
         new Natural("acacia_leaves", "acacia_sapling", 0.05, 0.3), new Natural("dark_oak_leaves", "dark_oak_sapling", 0.05, 0.3),
         new Natural("cherry_leaves", "cherry_sapling", 0.05, 0.3), new Natural("pale_oak_leaves", "pale_oak_sapling", 0.05, 0.3),
         new Natural("short_grass", "wheat_seeds", 0.125, 0.3), new Natural("tall_grass", "wheat_seeds", 0.125, 0.3),
-        new Natural("fern", "wheat_seeds", 0.125, 0.3), new Natural("large_fern", "wheat_seeds", 0.125, 0.3));
+        new Natural("fern", "wheat_seeds", 0.125, 0.3), new Natural("large_fern", "wheat_seeds", 0.125, 0.3),
+        // obsidian: not gone looking for but made, water on a lava pool (Step.Obsidian); the cost is the pour and the
+        // 9.4 s a block with a diamond pickaxe. The row is here so that its tools are asked of the game like the others'
+        new Natural(Planner.OBSIDIAN, Planner.OBSIDIAN, 1, 20));
 
     /** Raw items mined deep down: a broken pickaxe there costs a climb to the surface, so the plan makes a spare. */
     public static final Set<String> DEEP = Set.of("redstone", "lapis_lazuli", "raw_gold", "diamond");
@@ -84,10 +87,43 @@ public final class Sources {
         "clay_ball", "cobblestone", "cobbled_deepslate", "granite", "diorite", "andesite", "tuff", "sandstone",
         "red_sandstone", "coal", "raw_iron", "raw_copper");
 
+    /**
+     * (-Dmcbc.webs=on, off by default) Cobwebs, which hang in old mineshafts: cut with shears they are the web itself, with a sword string. Which of
+     * the two falls is in the loot table and not in the block, so the tools stand here. Webs lie deep, so a plan has a pickaxe for the way as well
+     * ({@link #WAY}). No wooden sword: it lasts for 29 webs, and a step with a wooden tool counts as digging with a wooden pickaxe.
+     */
+    public static final boolean WEBS = "on".equalsIgnoreCase(System.getProperty("mcbc.webs", "off"));
+    public static final String WEB = "cobweb";
+    /** What a web gives, and what it must be cut with. */
+    public static final Map<String, List<String>> WEB_TOOLS = Map.of(WEB, List.of("shears"),
+        "string", List.of("stone_sword", "copper_sword", "iron_sword", "diamond_sword", "netherite_sword"));
+    /** Dug with on the way to a web and home again: a stone pickaxe (131 blocks) broke under way, 50 blocks below home, and without one the bot does not come up. */
+    public static final List<String> WAY = List.of("iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe");
+
+    /** Whether {@code src} is webs to cut (and not some other way to string). */
+    public static boolean web(Source src) { return src.blocks().size() == 1 && src.blocks().get(0).equals(WEB); }
+
+    /** The tools that would take the other thing from what {@code src} breaks: not to be at hand for it. */
+    public static List<String> wrongTools(Source src) {
+        if (!web(src)) return List.of();
+        return src.item().equals(WEB) ? List.of("wooden_sword", "golden_sword", "stone_sword", "copper_sword", "iron_sword", "diamond_sword", "netherite_sword") : List.of("shears");
+    }
+
     /** Items a block drops only now and then: Baritone does not go after such a drop, the gather step walks to it. */
     public static final Set<String> CHANCE = Set.of("flint", "apple", "oak_sapling", "birch_sapling", "spruce_sapling",
         "jungle_sapling", "acacia_sapling", "dark_oak_sapling", "cherry_sapling", "pale_oak_sapling", "wheat_seeds");
     private static final List<String> DIGGING = List.of("stone_pickaxe", "iron_pickaxe", "diamond_pickaxe");
+
+    /**
+     * Blocks of the Nether, only for a planner that may go there and only for what the overworld has no block or recipe
+     * for (see {@link Planner}). Every one is dug with any pickaxe or by hand: a trip carries a pickaxe anyway. Not here:
+     * ancient debris (deep in lava), nether wart and nether bricks (fortress; bricks are smelted from netherrack),
+     * nether gold ore (gold by nuggets would take a hill of it).
+     */
+    public static final List<Natural> NETHER = List.of(
+        n("netherrack", 1), new Natural("nether_quartz_ore", "quartz", 1, 6), new Natural("glowstone", "glowstone_dust", 3, 12),
+        n("soul_sand", 3), n("soul_soil", 3), n("basalt", 3), n("blackstone", 4), n("magma_block", 6),
+        n("crimson_stem", 5), n("warped_stem", 5), n("shroomlight", 12));
 
     private static Natural n(String block, double cost) {
         return new Natural(block, block, 1, cost);
@@ -110,9 +146,16 @@ public final class Sources {
      * The sources for every item the natural blocks drop, given what the game says each block needs held
      * ({@code toolsFor}: block -> items that are the right tool for it; empty or absent = the hand will do).
      */
-    public static Map<String, Source> sources(Map<String, List<String>> toolsFor) {
+    public static Map<String, Source> sources(Map<String, List<String>> toolsFor) { return sources(toolsFor, WEBS); }
+
+    static Map<String, Source> sources(Map<String, List<String>> toolsFor, boolean webs) { return sources(NATURAL, toolsFor, webs); }
+
+    /** The same for the Nether's blocks (no mineshafts there, so no webs). */
+    public static Map<String, Source> nether(Map<String, List<String>> toolsFor) { return sources(NETHER, toolsFor, false); }
+
+    private static Map<String, Source> sources(List<Natural> natural, Map<String, List<String>> toolsFor, boolean webs) {
         Map<String, List<Natural>> byItem = new LinkedHashMap<>();
-        for (Natural n : NATURAL) byItem.computeIfAbsent(n.drops, k -> new ArrayList<>()).add(n);
+        for (Natural n : natural) byItem.computeIfAbsent(n.drops, k -> new ArrayList<>()).add(n);
         Map<String, Source> out = new LinkedHashMap<>();
         for (var e : byItem.entrySet()) {
             // one source per item: its blocks, a tool that works on every one of them that needs one (the bot may come
@@ -133,6 +176,7 @@ public final class Sources {
             if (CAVE.contains(e.getKey())) tools = DIGGING;
             out.put(e.getKey(), new Source(e.getKey(), blocks, tools, cost));
         }
+        if (webs) for (String item : List.of(WEB, "string")) out.put(item, new Source(item, List.of(WEB), WEB_TOOLS.get(item), 25));
         return out;
     }
 }

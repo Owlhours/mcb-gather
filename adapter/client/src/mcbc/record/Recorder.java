@@ -13,10 +13,13 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.GZIPOutputStream;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.chat.GuiMessage;
+import net.minecraft.client.multiplayer.chat.GuiMessageSource;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
@@ -32,7 +35,8 @@ import net.minecraft.world.level.block.state.BlockState;
  * viewer can play it back (blocks breaking and going down at the moment they did, the player moving each tick, its
  * inventory, health and air, and what the bot thought it was doing).
  *
- * <p>On by default for gathering runs. {@code -Dmcbc.record=off} (or env {@code MCBC_RECORD=0}) turns it off;
+ * <p>Off by default. {@code record=on} in {@code config/mcb-client.properties}, {@code -Dmcbc.record=on} or env
+ * {@code MCBC_RECORD=on} turns it on for gathering runs (the property or env, when given, beats the file);
  * {@code mcbc.record.dir} / {@code MCBC_RECORD_DIR} is where recordings go (default {@code <game dir>/mcb-recordings}),
  * one folder per run under a folder per day ({@code <dir>/<yyyy-mm-dd>/<name>/rec.tsv.gz}), so old days are easy to
  * delete; {@code mcbc.record.name} / {@code MCBC_RECORD_NAME} names the run folder.
@@ -66,6 +70,9 @@ public final class Recorder {
     private static Object lastChat;
     private static Map<String, Integer> lastSkips = new TreeMap<>();
     private static final Map<BlockState, String> STATES = new IdentityHashMap<>();
+    /** The recorded player's name, and every other player's seen in the world (opened to LAN): no row names those. */
+    private static String own;
+    private static final Set<String> others = ConcurrentHashMap.newKeySet();
 
     // ------------------------------------------------------------------------------------------------ settings
 
@@ -76,8 +83,14 @@ public final class Recorder {
     }
 
     public static boolean enabled() {
-        String v = setting("mcbc.record", "MCBC_RECORD", "on").toLowerCase(java.util.Locale.ROOT);
-        return !(v.equals("off") || v.equals("0") || v.equals("false") || v.equals("no"));
+        String v = setting("mcbc.record", "MCBC_RECORD", null);
+        return v == null ? mcbc.GatherConfig.record : isOn(v);
+    }
+
+    /** Only a clear yes switches the recorder on. */
+    public static boolean isOn(String v) {
+        String s = v.trim().toLowerCase(java.util.Locale.ROOT);
+        return s.equals("on") || s.equals("1") || s.equals("true") || s.equals("yes");
     }
 
     // ------------------------------------------------------------------------------------------------ start / stop
@@ -90,8 +103,8 @@ public final class Recorder {
         if (s == null) { mcbc.McbcMod.event("recorder: not recording (needs singleplayer: block changes come from the integrated server)"); return; }
         try {
             radius2 = (int) Math.pow(Integer.parseInt(setting("mcbc.record.radius", "MCBC_RECORD_RADIUS", "64")), 2);
-            Path base = Path.of(setting("mcbc.record.dir", "MCBC_RECORD_DIR",
-                    net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir().resolve("mcb-recordings").toString()));
+            String where = setting("mcbc.record.dir", "MCBC_RECORD_DIR", null);
+            Path base = where != null ? Path.of(where) : net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir().resolve("mcb-recordings");
             String n = setting("mcbc.record.name", "MCBC_RECORD_NAME",
                     LocalTime.now().format(DateTimeFormatter.ofPattern("HHmmss")) + "-" + name.replaceAll("[^\\w.-]", "_"));
             Path day = base.resolve(LocalDate.now().toString());
@@ -114,7 +127,9 @@ public final class Recorder {
         lastPathing = null; lastHp = -1; wasDead = false; endAt = -1;
         lastSkips = new TreeMap<>();
         lastChat = topChat(mc);
-        ServerLevel ow = s.overworld();
+        own = mc.player == null ? null : mc.player.getGameProfile().name();
+        others.clear();
+        if (s.getPlayerList() != null) seen(s.getPlayerList().getPlayers());
         Map<String, Object> h = new LinkedHashMap<>();
         h.put("format", "mcbrec");
         h.put("version", 1);
@@ -126,7 +141,6 @@ public final class Recorder {
         h.put("run", name);
         h.put("origin", List.of(origin[0], origin[1], origin[2]));
         h.put("size", List.of(size[0], size[1], size[2]));
-        h.put("seed", String.valueOf(ow.getSeed()));
         h.put("radius", (int) Math.sqrt(radius2));
         h.put("goal", goal);
         line("H\t" + json(h));
@@ -186,7 +200,18 @@ public final class Recorder {
     /** An event row: kind and free text (tabs and newlines folded to spaces). */
     public static void event(String kind, String text) {
         if (!active) return;
-        line("E\t" + tick + "\t" + kind + "\t" + clean(text));
+        line("E\t" + tick + "\t" + kind + "\t" + clean(mcbc.Redact.names(mcbc.Redact.seed(text), others)));
+    }
+
+    private static void seen(List<ServerPlayer> ps) {
+        for (ServerPlayer p : ps) if (!p.getScoreboardName().equals(own)) others.add(p.getScoreboardName());
+    }
+
+    /** Chat rows are this mod's lines and Baritone's only: the server's and other players' lines name people. */
+    private static boolean recordsChat(GuiMessage m) {
+        if (m.source() == GuiMessageSource.PLAYER) return false;
+        String s = m.content().getString();
+        return s.startsWith("[MCB] ") || s.startsWith("[Baritone] ");
     }
 
     private static String clean(String s) { return s == null ? "" : s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' '); }
@@ -229,6 +254,7 @@ public final class Recorder {
         long t0 = System.nanoTime();
         tick = s.getTickCount();
         List<ServerPlayer> ps = s.getPlayerList().getPlayers();
+        seen(ps);
         if (!ps.isEmpty()) {
             ServerPlayer p = ps.get(0);
             px = p.getX(); pz = p.getZ();
@@ -302,7 +328,7 @@ public final class Recorder {
         if (top != null && top != lastChat) {
             List<?> l = chatList(mc);
             java.util.ArrayList<String> fresh = new java.util.ArrayList<>();
-            for (Object o : l) { if (o == lastChat) break; if (o instanceof GuiMessage m) fresh.add(m.content().getString()); if (fresh.size() > 50) break; }
+            for (Object o : l) { if (o == lastChat) break; if (o instanceof GuiMessage m && recordsChat(m)) fresh.add(m.content().getString()); if (fresh.size() > 50) break; }
             for (int i = fresh.size() - 1; i >= 0; i--) event("chat", fresh.get(i));
             lastChat = top;
         }

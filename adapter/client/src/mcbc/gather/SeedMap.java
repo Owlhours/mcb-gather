@@ -301,7 +301,8 @@ public final class SeedMap {
         var pl = mc.player;
         String here = pl == null ? "?" : w.source.getNoiseBiome(pl.getBlockX() >> 2, pl.getBlockY() >> 2, pl.getBlockZ() >> 2, w.sampler).unwrapKey().map(k -> k.identifier().getPath()).orElse("?");
         mcbc.McbcMod.LOG.info("[mcbc] seedmap: oak_log grows in {}; here {}", w.grows.get("oak_log"), here);
-        return "biome here (seed map): " + here + ". seed map on (seed " + w.seed + (manualSeed != null ? ", given by hand, vanilla overworld assumed" : ", from this world") + "): knows where "
+        // (never the number itself: the game copies every chat line into latest.log)
+        return "biome here (seed map): " + here + ". seed map on (" + (manualSeed != null ? "the seed you gave is set, vanilla overworld assumed" : "this world's seed is set") + "): knows where "
             + w.grows.size() + " kinds of natural block grow";
     }
 }

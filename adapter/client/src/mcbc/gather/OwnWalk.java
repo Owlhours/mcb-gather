@@ -20,7 +20,7 @@ import net.minecraft.world.level.block.Blocks;
 final class OwnWalk {
     private OwnWalk() { }
 
-    private static final String MODE = OwnModes.WALK;
+    private static final String MODE = OwnModes.WALK;   // (-Dmcbc.ownWalk=on: the own walker; Baritone walks by default)
     /** on, verbose (= on with the [ownwalk] log lines), off (default: Baritone walks). */
     static final boolean ON = "on".equalsIgnoreCase(MODE) || "verbose".equalsIgnoreCase(MODE);
 
@@ -57,9 +57,13 @@ final class OwnWalk {
     static boolean walking() { return active; }
     static boolean pathing() { return active && leg != null; }
 
-    static void walkNear(BlockPos p, int r) { start(p.getX(), p.getY(), p.getZ(), r, false); }
     /** To that very cell (range 0 is "at home": within 2.5 of it). */
     static void walkTo(BlockPos p) { start(p.getX(), p.getY(), p.getZ(), -1, false); }
+    /** The callers measure the range as a distance (WalkPlan.near): in a square's corner WalkToSite stood 4.24 off, wanting 4, for its whole 4 minutes. Not for getTo: a chest in a wall is reached from where one can stand. */
+    private static boolean round;
+    /** To a station the hand has to reach: 3 up from the floor is near enough, so the square of getTo, not a distance. */
+    static void walkInReach(BlockPos p) { start(p.getX(), p.getY(), p.getZ(), 2, false); }
+    static void walkNear(BlockPos p, int r) { start(p.getX(), p.getY(), p.getZ(), r, false); round = r > 0; }
     static void getTo(BlockPos p) { start(p.getX(), p.getY(), p.getZ(), 1, false); }
     static void walkXZ(int x, int z) { start(x, Integer.MIN_VALUE, z, 1, true); }
 
@@ -135,7 +139,7 @@ final class OwnWalk {
         if (plan != null) plan.invalidate();   // a new walk reads the world afresh (the gather may have mined or placed since)
         boolean same = gx == x && gy == y && gz == z && xzOnly == onlyXZ;
         gx = x; gy = y; gz = z; range = r; xzOnly = onlyXZ;
-        active = true; leg = null; idx = 0; replans = 0; stuckT = 0; bestD = Double.MAX_VALUE; planT = 0; headway = Double.MAX_VALUE;
+        active = true; round = false; leg = null; idx = 0; replans = 0; stuckT = 0; bestD = Double.MAX_VALUE; planT = 0; headway = Double.MAX_VALUE;
         // the steps it could not make stay blocked while the gather asks for the same goal again (it re-asks every 2 s after a give-up)
         if (plan != null && !same) { plan.clearBlocked(); plan.newGoal(); snowNo = null; }
     }
@@ -159,6 +163,18 @@ final class OwnWalk {
         installed = false;
     }
 
+    /** The column to plan from: with the middle past the edge of a ledge that still carries the bot, the block that does (the one most under it). */
+    private static int[] held(WalkPlan wp, net.minecraft.client.player.LocalPlayer p, int px, int py, int pz) {
+        int[] at = {px, pz};
+        if (!p.onGround() || p.isInWater() || wp.standable(px, py, pz)) return at;
+        double best = Double.MAX_VALUE;
+        for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
+            double ox = Math.max(0, Math.abs(p.getX() - (px + dx + 0.5)) - 0.5), oz = Math.max(0, Math.abs(p.getZ() - (pz + dz + 0.5)) - 0.5);
+            if (ox < 0.3 && oz < 0.3 && ox + oz < best && wp.standable(px + dx, py, pz + dz)) { best = ox + oz; at[0] = px + dx; at[1] = pz + dz; }
+        }
+        return at;
+    }
+
     private static Object planLevel;
 
     private static WalkPlan plan(Minecraft mc) {
@@ -180,6 +196,8 @@ final class OwnWalk {
                 var st = Block.stateById(i);
                 if (st != null && st.is(net.minecraft.tags.BlockTags.CLIMBABLE) && !(st.getBlock() instanceof net.minecraft.world.level.block.LadderBlock)
                     && !(st.getBlock() instanceof net.minecraft.world.level.block.ScaffoldingBlock) && mcb.build.StateInfo.rung[i] == 0) plan.rung(i);
+                // (in the Nether a portal is no way through: the walk would end in the other dimension. As GatherBaritone.avoidPortals)
+                if (st != null && st.is(Blocks.NETHER_PORTAL) && mc.level.dimension() == net.minecraft.world.level.Level.NETHER) plan.shut(i);
             }
         }
         return plan;
@@ -205,6 +223,7 @@ final class OwnWalk {
         double dxg = gx + 0.5 - p.getX(), dzg = gz + 0.5 - p.getZ();
         boolean nearXZ = range < 0 ? Math.abs(dxg) <= 0.5 && Math.abs(dzg) <= 0.5 : range == 0 ? Math.hypot(dxg, dzg) <= 2.5 : Math.abs(dxg) <= range + 0.5 && Math.abs(dzg) <= range + 0.5;
         boolean nearY = range < 0 ? Math.abs(goalY - py) <= 1 : range == 0 ? py >= goalY && py <= goalY + 1 : Math.abs(goalY - py) <= range;
+        if (round) nearXZ &= WalkPlan.near(px - gx, py - goalY, pz - gz, range);
         if (nearXZ && nearY && p.onGround() && !(gate.busy() && leg != null && idx < leg.length)) {   // (not in a doorway: through it first, and the door closed)
             arrived(); return;
         }
@@ -220,14 +239,16 @@ final class OwnWalk {
             WalkPlan wp = plan(mc);
             wp.now = mc.level.getGameTime();   // (the window cache: a window read within 40 ticks nearby is used again)
             wp.blocks = footingBlocks(p);
-            wp.hurtDrop = p.getHealth() >= 16 ? 6 : 0;   // a drop of up to 6 (3 damage) only from near full health, and only when nothing else is found
+            wp.hurtDrop = p.getHealth() >= 16 && mc.level.dimension() != net.minecraft.world.level.Level.NETHER ? 6 : 0;   // a drop of up to 6 (3 damage) only from near full health, and only when nothing else is found
             // (as for Baritone) no digging on a long walk: a shaft down on the way to a far place ends in a cave
             wp.mineRule = DIG && Math.hypot(gx - px, gz - pz) <= 64 ? GatherRules::mineTicks : null;
             // (out of a hole in powder snow it must be able to dig, however far the goal is)
             if (snowHole != null && Math.hypot(snowHole[0] - px, snowHole[2] - pz) > 16) snowHole = null;
             if (DIG && wp.mineRule == null && snowHole != null) wp.mineRule = wp.outOfSnow(GatherRules::mineTicks, snowHole[0], snowHole[1], snowHole[2]);
-            wp.pillarRule = (x, y, z) -> { BaseGuard bg = BaseGuard.active(); return bg == null || bg.placeOk(new BlockPos(x, y, z)); };   // as the base guard allows placements (beside the box, outside the base)
-            leg = wp.plan(px, py, pz, gx, goalY, gz, range);
+            wp.pillarRule = (x, y, z) -> BaseGuard.mayPlace(new BlockPos(x, y, z));   // as the base guard allows placements (beside the box, outside the base; a fetching run: never in the build box)
+            wp.round = round;
+            int[] at = held(wp, p, px, py, pz);
+            leg = wp.plan(at[0], py, at[1], gx, goalY, gz, range);
             legs++; idx = 1; stuckT = 0; bestD = Double.MAX_VALUE;
             if (VERBOSE) mcbc.McbcMod.LOG.info("[ownwalk] from {},{},{} to {},{},{} range {}: {} ({} cells, arrives {}, {} ms)", px, py, pz, gx, goalY, gz, range, leg == null ? "NO LEG" : "leg", leg == null ? 0 : leg.length, leg != null && leg.arrives, (System.nanoTime() - t0) / 1_000_000);
             if (leg == null && VERBOSE && replans == 2) {
@@ -252,13 +273,15 @@ final class OwnWalk {
         // on a level run of walk steps the corner of the staircase the 4-way search draws is cut: a cell counts as passed a little earlier
         // (any cell up to the one it steers at: going by k at a distance it stood beyond the corner until the 3 s stall, 213 times in one run)
         if (aimLeg != leg || aimK != k) { aimLeg = leg; aimK = k; aim = WalkFollow.aim(leg, k, plan(mc)::cuttable, plan(mc)::leaf); }
-        if (p.onGround() && ty == py) { int m = WalkFollow.passed(leg, k, aim, p.getX(), p.getZ()); if (m >= k) { idx = m + 1; stuckT = 0; bestD = Double.MAX_VALUE; return; } }
+        // (in water one deep jump is held and it floats: on that level there counts as on the ground)
+        boolean on = p.onGround() || p.isInWater();
+        if (on && ty == py) { int m = WalkFollow.passed(leg, k, aim, p.getX(), p.getZ()); if (m >= k) { idx = m + 1; stuckT = 0; bestD = Double.MAX_VALUE; return; } }
         if (leg.move[k] == Nav.PILLAR) there = hd < 0.35 && p.getY() >= ty - 0.15 && p.onGround();
         if (leg.move[k] == Nav.LADDER || leg.move[k] == Nav.SWIM) there = hd < 0.45 && Math.abs(p.getY() - ty) < 0.6;   // on the rung / at the surface of that very cell, not anywhere below it (seen: every vine step was "reached" at the foot of the column)
         if (leg.move[k] == Nav.MINE) there = hd < 0.35 && Math.abs(p.getY() - ty) < 0.45 && p.onGround();   // dug into: standing in the target cell, not merely above it
         if (leg.move[k] == Nav.GATE) there = WalkGate.through(leg, k, p.getX(), p.getY(), p.getZ());
         boolean hold = k == leg.length - 1 && gate.behind();   // (the last step after a gate: until the body is out of it and it is closed)
-        if (!hold && (there || hd < 0.6 && py == ty && p.onGround() && leg.move[k] != Nav.GATE && leg.move[k] != Nav.PILLAR && leg.move[k] != Nav.MINE)) { idx++; stuckT = 0; bestD = Double.MAX_VALUE; if (idx >= leg.length) { input.release(); } return; }
+        if (!hold && (there || hd < 0.6 && py == ty && (p.onGround() || on && leg.move[k] == Nav.WALK) && leg.move[k] != Nav.GATE && leg.move[k] != Nav.PILLAR && leg.move[k] != Nav.MINE)) { idx++; stuckT = 0; bestD = Double.MAX_VALUE; if (idx >= leg.length) { input.release(); } return; }
         // off the leg (pushed, fell, a block changed): plan again from here
         if (Math.abs(px - leg.xyz[3 * (k - 1)]) > 2 && Math.abs(px - tx) > 2 || Math.abs(pz - leg.xyz[3 * (k - 1) + 2]) > 2 && Math.abs(pz - tz) > 2) { if (VERBOSE) mcbc.McbcMod.LOG.info("[ownwalk] off the leg at {},{},{} (next {},{},{} move {})", px, py, pz, tx, ty, tz, leg.move[k]); leg = null; replans++; return; }
         if (WalkGate.needed(world(mc), leg, k) && gateStep(mc, p, k)) return;
@@ -628,7 +651,7 @@ final class OwnWalk {
     /** The y of the surface cell of column (x,z) as the world shows it now (the feet cell above the highest solid block), or fallback. */
     private static int columnY(Minecraft mc, int x, int z, int fallback) {
         var level = mc.level;
-        if (!mcbc.LocalClient.loaded(level, x, z)) return fallback;
+        if (!mcbc.LocalClient.loaded(level, x, z) || level.dimension() == net.minecraft.world.level.Level.NETHER) return fallback;   // (there the top of a column is the bedrock roof)
         int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
         return y;
     }

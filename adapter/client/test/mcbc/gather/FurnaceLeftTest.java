@@ -82,18 +82,29 @@ class FurnaceLeftTest {
         assertSame(c.me.inventoryMenu, c.me.containerMenu);
     }
 
-    /** A furnace that was there before, with things in it: these stay. */
-    @Test void whatTheOwnerHadInItStays() {
+    /** A furnace that was there before, with things in it: nothing of it is used or taken; the run goes elsewhere. */
+    @Test void whatTheOwnerHadInItIsNotTouched() {
         in.setItem(0, new ItemStack(Items.COBBLESTONE, 50));
         in.setItem(1, new ItemStack(Items.COAL, 30));
         Object a = smelt(5, 2, 1);
         String end = null;
-        for (int i = 0; i < 400 && end == null; i++) { end = c.play(a, 1); if (i > 10 && done < 5) burn(); }
-        assertEquals("ok", end);
-        assertEquals(5, GatherRun.count(c.me, Items.STONE));
-        assertEquals(45, in.getItem(0).getCount());
-        assertEquals(29, in.getItem(1).getCount());
-        assertEquals(5, GatherRun.count(c.me, Items.COBBLESTONE), "the run's own, not needed");
-        assertEquals(2, GatherRun.count(c.me, Items.COAL));
+        for (int i = 0; i < 400 && end == null; i++) end = c.play(a, 1);
+        assertTrue(end != null && end.contains("is in use"), end);
+        assertEquals(50, in.getItem(0).getCount());
+        assertEquals(30, in.getItem(1).getCount());
+        assertEquals(0, GatherRun.count(c.me, Items.STONE));
+        assertEquals(5, GatherRun.count(c.me, Items.COBBLESTONE));
+        assertSame(c.me.inventoryMenu, c.me.containerMenu);
+    }
+
+    /** Finished output left in somebody's furnace stays there. */
+    @Test void somebodysFinishedOutputStays() {
+        in.setItem(2, new ItemStack(Items.IRON_INGOT, 5));
+        Object a = smelt(5, 2, 1);
+        String end = null;
+        for (int i = 0; i < 400 && end == null; i++) end = c.play(a, 1);
+        assertTrue(end != null && end.contains("is in use"), end);
+        assertEquals(5, in.getItem(2).getCount());
+        assertEquals(0, GatherRun.count(c.me, Items.IRON_INGOT));
     }
 }

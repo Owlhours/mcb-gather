@@ -1,0 +1,18 @@
+mcb-job	1
+id	3f0c9a52
+part	2
+player	Builder1
+world	singleplayer:new world
+dimension	minecraft:overworld
+mod	0.9.10
+schematic	Oak House.schem	9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08	9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.schem
+origin	120	64	-340
+stage	gather
+player-item	minecraft:diamond_pickaxe	1
+temp	minecraft:overworld	119	64	-341	minecraft:dirt
+seen-at	minecraft:overworld	131	70	-322
+seen-item	minecraft:oak_log	37
+budget	2	1	0
+lowest	gather	311
+saved	1766361600000
+end

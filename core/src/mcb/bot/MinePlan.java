@@ -44,8 +44,11 @@ public final class MinePlan {
     public int minY = Integer.MIN_VALUE;
     /** For exposed blocks more than 3 to the side of the player or 2 up or down: not below this (nobody walks down a hill for one; the walls of its own hole do count, down to minY). */
     public int farMinY = Integer.MIN_VALUE;
-    /** The player stands in a hole it dug: the blocks round it count down to minY. Not before: exposed stones led it down a cave, each near the last. */
-    public boolean ownHole;
+    /**
+     * The cells the miner opened in this step, null for none: from one of those a near block counts down to minY (the walls of its own hole), from any other cell only
+     * down to farMinY. One staircase of one step used to be enough for all blocks near the player: exposed stones then led it down a ravine into water.
+     */
+    public Skip ownCell;
     /** Counters for the notes: searches, none found, candidates dropped for liquid / skip. */
     public long searches, none, liquidSkipped, skipped, notLowest;
     /** Of the last find: candidates, stance cells, and why it found nothing (for the notes). */
@@ -66,7 +69,7 @@ public final class MinePlan {
         for (int y = Math.max(y0, minY); y <= py + up; y++) for (int z = z0; z <= pz + radius; z++) for (int x = x0; x <= px + radius; x++) {
             if (!wanted.test(w.get(x, y, z))) continue;
             int dx = x - px, dy = y - py, dz = z - pz;
-            if (y < farMinY && (!ownHole || Math.abs(dx) > 3 || Math.abs(dz) > 3 || Math.abs(dy) > 2)) continue;
+            if (y < farMinY && (ownCell == null || Math.abs(dx) > 3 || Math.abs(dz) > 3 || Math.abs(dy) > 2)) continue;
             if (total == near.length) near = java.util.Arrays.copyOf(near, 2 * total);
             near[total++] = (long) (dx * dx + 4 * dy * dy + dz * dz) << 32 | ((y - y0) * wd + z - z0) * wd + x - x0;
         }
@@ -103,6 +106,7 @@ public final class MinePlan {
                 int[] b = batch[c];
                 if (pass == 1 && minFeetY != Integer.MAX_VALUE && b[1] >= minFeetY && room(b[0], b[1] + 1, b[2])) {
                     int fl = w.get(b[0], b[1] - 1, b[2]);
+                    if (tooDeepFrom(b[1], b[0], b[1] + 1, b[2])) continue;
                     if (!StateInfo.walkThrough[fl] && !liquid(fl)) { cells[3 * m] = b[0]; cells[3 * m + 1] = b[1] + 1; cells[3 * m + 2] = b[2]; owner[m] = c; m++; }
                 }
                 for (int dy = -2; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
@@ -111,7 +115,7 @@ public final class MinePlan {
                     if (dx == 0 && dz == 0 && (dy != -2 || StateInfo.gravity[w.get(b[0], b[1], b[2])])) continue;
                     if ((pass == 1) != (dy <= 0)) continue;
                     int sx = b[0] + dx, sy = b[1] + dy, sz = b[2] + dz;
-                    if (!room(sx, sy, sz)) continue;
+                    if (!room(sx, sy, sz) || tooDeepFrom(b[1], sx, sy, sz)) continue;
                     cells[3 * m] = sx; cells[3 * m + 1] = sy; cells[3 * m + 2] = sz; owner[m] = c; m++;
                 }
             }
@@ -156,6 +160,9 @@ public final class MinePlan {
         }
         return null;
     }
+
+    /** A block at height y below farMinY, and the stance is not a cell the miner opened itself. */
+    private boolean tooDeepFrom(int y, int sx, int sy, int sz) { return y < farMinY && (ownCell == null || !ownCell.skip(sx, sy, sz)); }
 
     /** {@link #roomToStand} remembered for one find (0 = not asked yet, 1 = room, 2 = none): the stances of neighbouring blocks are the same cells. */
     private byte[] room = new byte[0];

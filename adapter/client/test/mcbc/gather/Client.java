@@ -150,6 +150,8 @@ public final class Client {
         Map<BlockPos, BlockState> blocks;
         boolean sky;
         Chunk chunk;
+        /** Other players in the world. */
+        List<net.minecraft.client.player.AbstractClientPlayer> others;
         private Level() { super(null, null, null, null, 0, 0, null, false, 0, 0); }
         @Override public BlockState getBlockState(BlockPos p) { return blocks.getOrDefault(p, (p.getY() < 64 ? Blocks.STONE : Blocks.AIR).defaultBlockState()); }
         @Override public FluidState getFluidState(BlockPos p) { return getBlockState(p).getFluidState(); }
@@ -157,7 +159,7 @@ public final class Client {
         @Override public List<net.minecraft.world.entity.Entity> getEntities(net.minecraft.world.entity.Entity e, net.minecraft.world.phys.AABB b, java.util.function.Predicate<? super net.minecraft.world.entity.Entity> t) { return List.of(); }
         @Override public List<net.minecraft.world.phys.shapes.VoxelShape> getEntityCollisions(net.minecraft.world.entity.Entity e, net.minecraft.world.phys.AABB b) { return List.of(); }
         @Override public net.minecraft.world.level.border.WorldBorder getWorldBorder() { return new net.minecraft.world.level.border.WorldBorder(); }
-        @Override public List<net.minecraft.client.player.AbstractClientPlayer> players() { return List.of(); }
+        @Override public List<net.minecraft.client.player.AbstractClientPlayer> players() { return others == null ? List.of() : others; }
         @Override public long getGameTime() { return 1000; }
         @Override public boolean isRainingAt(BlockPos p) { return false; }
         @Override public boolean isRaining() { return false; }
@@ -202,7 +204,8 @@ public final class Client {
         @Override public boolean isDeadOrDying() { return dead; }
         @Override public boolean isUnderWater() { return false; }
         boolean wet;
-        @Override public float getHealth() { return 20; }
+        float lost;
+        @Override public float getHealth() { return 20 - lost; }
         @Override public boolean isInWater() { return wet; }
         @Override public boolean isInLava() { return false; }
         @Override public boolean isOnFire() { return false; }

@@ -6,10 +6,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 
-/** Which kind the build's 32 temporary blocks are now (dirt or cobblestone), and what a raised home adds to them. */
+/** Which kind the build's temporary blocks are now (dirt or cobblestone), and what a raised home adds to them. */
 public final class TempBlocks {
-    /** How many temporary blocks the goal holds. */
-    static final int N = 32;
+    /** How many temporary blocks the goal holds: what this build needs, no fixed number. */
+    public final int n;
+
+    /**
+     * How many to bring for a build whose dry run had {@code counted} out at once: twice that and 2, as the real ground is not the dry run's (up
+     * to 18 of 38 too few in b2parity's six builds), and never fewer than a build without a count gets. 0: not counted.
+     */
+    public static int toBring(int counted) { return Math.max(DirtShort.COUNT, counted <= 0 ? 0 : 2 * counted + 2); }
 
     /** The temporary-block kinds this build allows (dirt, cobblestone), the goal's own first. */
     public final List<String> kinds;
@@ -18,10 +24,13 @@ public final class TempBlocks {
     private boolean noMoreDirt;
     private final Consumer<String> note;
 
-    public TempBlocks(List<String> kinds, Consumer<String> note) { this.kinds = kinds; this.note = note; }
+    /** With the number a build gets that nobody has counted. */
+    public TempBlocks(List<String> kinds, Consumer<String> note) { this(kinds, DirtShort.COUNT, note); }
+
+    public TempBlocks(List<String> kinds, int n, Consumer<String> note) { this.kinds = kinds; this.n = n; this.note = note; }
 
     /**
-     * The goal with its 32 temporary blocks of the kind that is cheapest now: the builder takes any kind the build does
+     * The goal with its {@link #n} temporary blocks of the kind that is cheapest now: the builder takes any kind the build does
      * not use (the one it has most of), so cobblestone already carried counts, and in a desert, or down a mine, the
      * temporary blocks are cobblestone rather than dirt that is not there. {@code below}: underground.
      */
@@ -31,7 +40,7 @@ public final class TempBlocks {
         if (noMoreDirt) {   // all of it cobblestone, what is on top for the way home too; dirt already carried is used when it is enough for the build
             Map<String, Integer> g = new LinkedHashMap<>(goal);
             int cobble = g.remove("dirt");
-            if (dirt >= N && cobble >= N) {
+            if (dirt >= n && cobble >= n) {
                 int use = Math.min(dirt, cobble);
                 g.put("dirt", use);
                 cobble -= use;
@@ -39,18 +48,18 @@ public final class TempBlocks {
             if (cobble > 0) g.merge("cobblestone", cobble, Integer::sum);
             return g;
         }
-        if (dirt >= N) return goal;
+        if (dirt >= n) return goal;
         boolean pick = false;
         for (String k : have.keySet()) if (k.endsWith("_pickaxe")) pick = true;
         boolean noDirt = !seen.contains("grass_block") && !seen.contains("dirt");
         // (sticky: once cobblestone, it stays so, so the two kinds don't take turns)
-        String kind = ("cobblestone".equals(now) || cob >= N || cob > dirt || noDirt || (below && pick)) ? "cobblestone" : "dirt";
+        String kind = ("cobblestone".equals(now) || cob >= n || cob > dirt || noDirt || (below && pick)) ? "cobblestone" : "dirt";
         if (!kind.equals(now)) { if (now != null || kind.equals("cobblestone")) note.accept("  temporary blocks: " + kind + (noDirt ? " (no dirt near)" : below ? " (underground)" : "")); now = kind; }
         if (kind.equals("dirt")) return goal;
         Map<String, Integer> g = new LinkedHashMap<>(goal);
-        int n = g.get("dirt") - N;
-        if (n > 0) g.put("dirt", n); else g.remove("dirt");
-        g.merge("cobblestone", N, Integer::sum);
+        int rest = g.get("dirt") - n;
+        if (rest > 0) g.put("dirt", rest); else g.remove("dirt");
+        g.merge("cobblestone", n, Integer::sum);
         return g;
     }
 
@@ -68,12 +77,12 @@ public final class TempBlocks {
     public String pillarKind(Map<String, Integer> goal, Map<String, Integer> have, int pillar) {
         String kind = pillarKind(goal, have);
         Map<String, Integer> g = goal(goal, have, Set.of("dirt"), false);
-        if (pillarExtra(kind, g, have, pillar) > 0) for (String k : kinds) if (have.getOrDefault(k, 0) >= N && pillarExtra(k, g, have, pillar) == 0) return k;   // (enough for the pillar, and for the build if the way up takes the other kind)
+        if (pillarExtra(kind, g, have, pillar) > 0) for (String k : kinds) if (have.getOrDefault(k, 0) >= n && pillarExtra(k, g, have, pillar) == 0) return k;   // (enough for the pillar, and for the build if the way up takes the other kind)
         return kind;
     }
 
     private String pillarKind(Map<String, Integer> goal, Map<String, Integer> have) {
-        boolean dirt = !noMoreDirt && goal.containsKey("dirt") && kinds.contains("dirt") && have.getOrDefault("dirt", 0) >= N;   // (then goal() leaves it at dirt)
+        boolean dirt = !noMoreDirt && goal.containsKey("dirt") && kinds.contains("dirt") && have.getOrDefault("dirt", 0) >= n;   // (then goal() leaves it at dirt)
         if (now != null && kinds.contains(now) && !dirt) return now;
         String kind = null;
         for (String k : kinds) if (goal.containsKey(k)) { kind = k; break; }

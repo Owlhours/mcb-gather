@@ -38,7 +38,7 @@ class GatherHooksTest {
     }
 
     @AfterEach void clear() {
-        for (List<?> l : List.of(Hooks.TICK, Hooks.EVENTS, Hooks.CONFIG_LOADED, Hooks.HOLDERS, Hooks.OTHERS)) l.clear();
+        for (List<?> l : List.of(Hooks.TICK, Hooks.EVENTS, Hooks.CONFIG_LOADED, Hooks.MOUSE, Hooks.HOLDERS, Hooks.OTHERS)) l.clear();
         GameTime.byTicks = m -> false;
         GatherRun.current = null; GatherRun.last = null;
         AimFree.digTarget = null;
@@ -130,15 +130,15 @@ class GatherHooksTest {
     /** What a gathered build asks for: as it was before it had a class of its own. */
     @Test void aGatheredBuildIsStartedWithItsSetup() {
         int bread = net.minecraft.world.item.Item.getId(Items.BREAD);
-        assertNull(GatherBridge.startBuild(mc, "t", glass(), AT.offset(3, 0, 3), Set.of(bread), 7));
+        assertNull(GatherBridge.startBuild(mc, "t", glass(), AT.offset(3, 0, 3), Set.of(bread), 7, new GatherBridge.Gaps()));
         BuildSetup s = Driver.job.setup;
         Driver.job.stop("test");
-        assertEquals("7 false false 5 true true true", s.tempLeast() + " " + s.scaffolding() + " " + s.autoFill() + " " + s.clearPasses() + " " + s.strict() + " " + s.toolWork() + " " + s.grassDirt());
+        assertEquals("7 false false 5 true true true true true", s.tempLeast() + " " + s.scaffolding() + " " + s.autoFill() + " " + s.clearPasses() + " " + s.strict() + " " + s.toolWork() + " " + s.grassDirt() + " " + s.unwatched() + " " + s.ringPlants());
         Builder b = TestClient.blank(Builder.class);
         TestClient.set(b, "keep", new java.util.HashSet<Integer>());
         s.builder().accept(b);
         assertEquals(Set.of(bread), b.keep);
-        assertTrue(b.strictSections && b.leftClearHere);
+        assertTrue(b.strictSections && b.leftClearHere && b.grassDirtHere);
     }
 
     /** What is hung in beside it gets the same planner, after gathering's own. */

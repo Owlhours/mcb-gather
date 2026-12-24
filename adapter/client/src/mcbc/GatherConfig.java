@@ -1,6 +1,6 @@
 package mcbc;
 
-/** Gathering's settings. The first two are kept in the builder's file, config/mcb-client.properties, next to its own. */
+/** Gathering's settings. The first three are kept in the builder's file, config/mcb-client.properties, next to its own. */
 public final class GatherConfig {
     private GatherConfig() { }
 
@@ -10,6 +10,8 @@ public final class GatherConfig {
     /** (gather) The base, for gathering: the containers' area plus this many blocks around it. Nothing in it is broken,
      *  and Baritone places nothing in it. */
     public static int baseMargin = 24;
+    /** The run recorder (docs/RECORDING.md): off unless {@code record=on} in the file; -Dmcbc.record / MCBC_RECORD beat this. */
+    public static boolean record = false;
     /** Clearing passes of a gathered build while each leaves fewer blocks (the first included). */
     public static int maxClearPasses = Integer.getInteger("mcbc.maxClearPasses", 5);
 
@@ -23,12 +25,14 @@ public final class GatherConfig {
     private static void read() {
         baseRadius = Math.max(0, number("baseRadius", baseRadius));
         baseMargin = Math.max(4, number("baseMargin", baseMargin));
+        record = mcbc.record.Recorder.isOn(Config.others.getProperty("record", "off"));
         keep();
     }
 
     private static void keep() {
         Config.others.setProperty("baseRadius", "" + baseRadius);
         Config.others.setProperty("baseMargin", "" + baseMargin);
+        Config.others.setProperty("record", record ? "on" : "off");
     }
 
     static void save() {

@@ -117,4 +117,14 @@ class WalkHomeTest {
         assertTrue(WalkHome.climbBelowHome(false, false, 60, 112, 105, 701));
         assertFalse(WalkHome.climbBelowHome(true, false, 60, 112, 105, 701), "once a walk");
     }
+
+    // ---- the pillar to a raised home is sized by the climb too
+
+    @Test
+    void thePillarIsSizedByTheClimbFromWhereTheBotStands() {
+        assertEquals(20, WalkHome.pillarSlack(6, 52, 69), "6 measured under home, 17 to climb");
+        assertEquals(9, WalkHome.pillarSlack(6, 66, 69), "the height under home where that is more");
+        assertEquals(9, WalkHome.pillarSlack(6, 90, 69), "from above: nothing to climb");
+        assertEquals(43, WalkHome.pillarSlack(6, -60, 69), "a climb out of a mine counts as 40 at most");
+    }
 }

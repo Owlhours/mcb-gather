@@ -25,7 +25,7 @@ class SupplyOutOfBuildTest {
         BlockPos chest = AT.offset(-3, 7, 0);   // (upstairs: the box is 2 high)
         TestWorld.put(chest, Blocks.CHEST.defaultBlockState());
         Driver.supplies.add(chest);
-        String build = mcbc.GatherBridge.startBuild(mc, "t", RunFixture.glass(), AT.offset(2, 0, 2), java.util.Set.of(), 32);
+        String build = mcbc.GatherBridge.startBuild(mc, "t", RunFixture.glass(), AT.offset(2, 0, 2), java.util.Set.of(), 32, new mcbc.GatherBridge.Gaps());
         assertNotNull(build);
         assertTrue(build.contains("7 blocks higher"), build);
         GatherRun.Preview p = GatherRun.prepare(mc, "t", RunFixture.glass(), AT.offset(2, 0, 2), null);

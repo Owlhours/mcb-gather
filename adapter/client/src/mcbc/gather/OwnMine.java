@@ -157,7 +157,7 @@ final class OwnMine {
                 OwnWalk.minePlan(mc).minY = Math.max(floor, ms.lowest(stoneStep));
                 OwnWalk.minePlan(mc).reachUp = logStep ? 4 : 0;   // (a trunk over the pit it stands in: the logs 3 and 4 above the feet were in reach)
                 OwnWalk.minePlan(mc).farMinY = Math.max(floor, ms.lowestFar());
-                OwnWalk.minePlan(mc).ownHole = ms.dugDown();
+                OwnWalk.minePlan(mc).ownCell = ms::isOwn;
                 MinePlan.Target tg = OwnWalk.minePlan(mc).find(me.getX(), me.getY(), me.getZ(), id -> wanted.get(id),
                     OwnMine::leave);
                 if (tg == null && (!TUNNEL || !stoneStep)) {
@@ -219,6 +219,7 @@ final class OwnMine {
             case BREAK -> {
                 if (gone(mc)) {
                     broken++; lastBroken = block; walkFails = 0;
+                    ms.broke(block.getX(), block.getY(), block.getZ());
                     // chain: the next block of the kind already in reach from here (a stance where the bot stands) is broken at once, without the
                     // drop wait and a new find tick (2.1 s a stone against Baritone's 1.7); the drops come in while it breaks
                     if (!logStep) {
@@ -375,18 +376,6 @@ final class OwnMine {
         return true;
     }
 
-    /** Holds something that is not a tool when no tool is quicker on this block: a pickaxe on dirt is no faster than a hand and loses a use per block. */
-    private static void holdForBlock(Minecraft mc, BlockState st) {
-        var inv = mc.player.getInventory();
-        float best = 1.0f;
-        for (int i = 0; i < 36; i++) best = Math.max(best, inv.getItem(i).getDestroySpeed(st));
-        if (best > 1.0f) { GatherRun.holdBestTool(mc, st); return; }
-        for (int i = 0; i < 9; i++) {
-            var it = inv.getItem(i);
-            if (it.isEmpty() || !it.isDamageableItem()) { inv.setSelectedSlot(i); return; }
-        }
-    }
-
     /**
      * Digs the planned staircase: the cells of a step are broken (the aim-free break, a tool only where it is quicker), then the player walks
      * into the step; at the last one it takes the block. Gives up on liquid, a health drop of 3, a cell that takes 25 s, a step it cannot get
@@ -405,11 +394,11 @@ final class OwnMine {
         if (ms.dug < stepEnd - from + 0 && from + ms.dug < stepEnd) {   // cells of this step still to break
             int k = from + ms.dug;
             BlockPos c = new BlockPos(ms.path.dig[3 * k], ms.path.dig[3 * k + 1], ms.path.dig[3 * k + 2]);
-            if (clear(mc, c)) { ms.dug++; ms.ticks = 0; AimFree.digTarget = null; mc.options.keyAttack.setDown(false); return; }
+            if (clear(mc, c)) { ms.broke(c.getX(), c.getY(), c.getZ()); ms.dug++; ms.ticks = 0; AimFree.digTarget = null; mc.options.keyAttack.setDown(false); return; }
             if (wet(mc, c)) { giveUpTunnel("liquid beside " + c.toShortString()); return; }
             if (AimFree.hitOn(mc, c, p.getEyePosition()) == null) { giveUpTunnel("cell out of reach"); return; }
             ms.ticks++;
-            if (ms.ticks == 1) holdForBlock(mc, mc.level.getBlockState(c));
+            if (ms.ticks == 1) GatherRun.holdBestTool(mc, mc.level.getBlockState(c));
             AimFree.digTarget = c;
             GatherRun.lookAt(p, Vec3.atCenterOf(c));
             mc.options.keyAttack.setDown(ms.ticks > 2);

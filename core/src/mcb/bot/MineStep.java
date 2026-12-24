@@ -28,6 +28,8 @@ public final class MineStep {
     /** Staircases given up or not found in a row. */
     public int fails;
     private boolean dugDown;
+    /** The cells it opened in this step: blocks it broke, and the steps of its stairs. */
+    private final Set<Long> opened = new HashSet<>();
     // the staircase
     public MinePlan.Tunnel path;
     /** Steps made; cells of the next one done; ticks spent on the present cell or walk. */
@@ -40,7 +42,7 @@ public final class MineStep {
     /** A step for another kind of block than the last. */
     public void newKind() { handed = false; moved = false; }
     /** A step starts (or is started again) with the player at height y. */
-    public void begin(int y) { startY = y; dugDown = false; fails = 0; }
+    public void begin(int y) { startY = y; dugDown = false; fails = 0; opened.clear(); }
     /** Back up its stairs before it looks for a block: the limits count from there. */
     public void backUp(int y) { startY = y; anchor = null; }
     /** Arrived at the better place. The limits count from the ground there, not from the tree it came from; but not again once it dug down (it chained down 27 blocks once). */
@@ -48,8 +50,10 @@ public final class MineStep {
 
     /** Baritone takes the step. It digs on from here, so the miner's stairs are no way back up any more. */
     public void toBaritone() { handed = true; fails = 0; anchor = null; }
-    /** It dug a staircase or a shaft in this step. */
-    public boolean dugDown() { return dugDown; }
+    /** It broke this block. */
+    public void broke(int x, int y, int z) { opened.add(key(x, y, z)); }
+    /** A cell it opened in this step: part of its own hole. */
+    public boolean isOwn(int x, int y, int z) { return opened.contains(key(x, y, z)); }
 
     /** The lowest block of the step's kind it may take. */
     public int lowest(boolean deep) { return startY == NONE ? Integer.MIN_VALUE : startY - (deep ? DEEP : FAR); }
@@ -75,7 +79,10 @@ public final class MineStep {
     }
 
     /** The player is in the next step. */
-    public void stepDone() { step++; dug = 0; ticks = 0; keepFloor(step); }
+    public void stepDone() {
+        step++; dug = 0; ticks = 0; keepFloor(step);
+        if (path != null && 3 * step + 2 < path.feet.length) broke(path.feet[3 * step], path.feet[3 * step + 1], path.feet[3 * step + 2]);
+    }
 
     /** (each when its step is reached: a staircase given up leaves no undug block forbidden) */
     private void keepFloor(int k) { if (k < pathFloors.size()) { int[] c = pathFloors.get(k); floors.add(key(c[0], c[1], c[2])); } }

@@ -33,6 +33,13 @@ public final class WalkPlan {
     }
 
     public static final int HALF = 48, DOWN = 24, UP = 40;
+    /** The window moved down by this much (on a tree top the ground is under it): see {@link #plan}. */
+    private static final int LOWER = 20;
+    private boolean low;
+    private int down() { return low ? DOWN + LOWER : DOWN; }
+    private int up() { return low ? UP - LOWER : UP; }
+    /** Legs found only with the window moved down. */
+    public long lowLegs;
     /** Blocks a drop may be (3 = no fall damage). */
     public int maxDrop = 3;
     /** Swim along the surface of water (and leave it onto a bank one block up); off: water is walked round or waded (the builder's old picture). */
@@ -62,6 +69,8 @@ public final class WalkPlan {
     private final WalkMarks marks = new WalkMarks();
     /** State s is climbed like a ladder (vines: which blocks these are is the game's to say). */
     public void rung(int s) { marks.rung(s); }
+    /** State s is no way through, like lava (a portal). */
+    public void shut(int s) { marks.shut(s); }
 
     /** Route cost of a cell the gather's lava alarm goes off at (lava or fire within 1 sideways, 1 below to 3 above: GatherRun.hazardNear, which
      *  stops the step, flees, and after 7 alarms ends the run) and of a cell with the body in a berry bush: about 8 steps of a way round. A cost and
@@ -130,8 +139,22 @@ public final class WalkPlan {
 
     public Leg plan(int sx, int sy, int sz, int gx, int gy, int gz, int range) {
         marks.on();
-        try { return planMarked(sx, sy, sz, gx, gy, gz, range); } finally { marks.off(); }
+        long[] asks = {sx, sy, sz, gx, gy, gz, range, blocks, hurtDrop, mineRule == null ? 0 : 1, round ? 1 : 0, blocked.size()};
+        thorough = !(java.util.Arrays.equals(asks, fruitless) && now - fruitlessAt >= 0 && now - fruitlessAt < 600);
+        try {
+            Leg l = planMarked(sx, sy, sz, gx, gy, gz, range);
+            if (l != null) fruitless = null; else if (thorough) { fruitless = asks; fruitlessAt = now; }
+            return l;
+        } finally { marks.off(); thorough = true; }
     }
+
+    /** The last question that got no leg from the long searches either, and when. The walker asks it again every 2 s, 20 times over, and a no from the
+     *  long ones takes seconds of the game's thread (seen: a chest not to be reached without digging, 3 s each, a survey of 168 s): not again for 30 s. */
+    private long[] fruitless;
+    private long fruitlessAt;
+    private boolean thorough = true;
+    /** Long searches made after the usual ones found nothing (the lowered window, a search without the effort limit). */
+    public long longSearches;
 
     private Leg planMarked(int sx, int sy, int sz, int gx, int gy, int gz, int range) {
         Leg l = plan0(sx, sy, sz, gx, gy, gz, range);
@@ -141,7 +164,20 @@ public final class WalkPlan {
             try { l = plan0(sx, sy, sz, gx, gy, gz, range); } finally { maxDrop = was; oneWayOk = false; }
             if (l != null) hurtDrops++;
         }
+        if (l == null && thorough && !low && cGrid != null && openBelow(cGrid)) {
+            // on a jungle's canopy, 30 over the ground: the way down the vines leaves the window at its lower edge, so there was no way for 3 minutes
+            low = true; longSearches++;
+            try { l = planMarked(sx, sy, sz, gx, gy, gz, range); } finally { low = false; }
+            if (l != null) lowLegs++;
+        }
         return l;
+    }
+
+    /** Whether the lowest layer of the window is mostly open: the ground lies deeper. */
+    private static boolean openBelow(Grid g) {
+        int n = 0, open = 0;
+        for (int z = 0; z < 2 * HALF; z += 6) for (int x = 0; x < 2 * HALF; x += 6) { n++; if (g.passable(g.x0 + x, g.y0 + 1, g.z0 + z)) open++; }
+        return open * 2 > n;
     }
 
     private Leg plan0(int sx, int sy, int sz, int gx, int gy, int gz, int range) {
@@ -159,15 +195,25 @@ public final class WalkPlan {
         // in powder snow that may not be broken (the base's): on its floor the bot does stand, and can wade out on the level
         if (g.in(sx, sy, sz) && StateInfo.powder[g.get(sx, sy, sz)] && StateInfo.colTop[g.get(sx, sy - 1, sz)] == 16) nav.startH = 0;
         // a goal above or below the window (home 90 over the bottom of a shaft): no cell of it is in the picture, whatever the distance sideways
-        boolean tall = gy - range - 1 > sy + UP - 3 || gy + range + 1 < sy - DOWN + 1;
+        boolean tall = gy - range - 1 > sy + up() - 3 || gy + range + 1 < sy - down() + 1;
         if (tall && dist <= HALF - 8) { Leg l = heightLeg(g, nav, sx, sy, sz, gx, gy, gz); if (l != null) return l; }
         if (dist <= HALF - 8) {
-            Leg l = route(g, nav, sx, sy, sz, gx, gy, gz, range);
-            // (the dig search ran out of budget, not out of cells: once more with digging cheap)
-            if (l == null && mineRule != null && lastMineCut) {
-                nav.mineCost = CHEAP_MINE;
-                try { l = route(g, nav, sx, sy, sz, gx, gy, gz, range); } finally { nav.mineCost = Nav.C_MINE; }
-            }
+            Leg l;
+            direct = true; pillarsCut = false;
+            try {
+                l = route(g, nav, sx, sy, sz, gx, gy, gz, range);
+                // (the dig search ran out of budget, not out of cells: once more with digging cheap)
+                if (l == null && mineRule != null && lastMineCut) {
+                    nav.mineCost = CHEAP_MINE;
+                    try { l = route(g, nav, sx, sy, sz, gx, gy, gz, range); } finally { nav.mineCost = Nav.C_MINE; }
+                }
+                if (l == null && pillarsCut && thorough) {
+                    // home in the air, the bot on a tree top: down the vines, across and up a pillar is further than the search's effort goes, and "no way" was the answer
+                    boolean was = lastExhausted;
+                    fullPillars = true; longSearches++;
+                    try { l = route(g, nav, sx, sy, sz, gx, gy, gz, range); } finally { fullPillars = false; lastExhausted = was; }
+                }
+            } finally { direct = false; }
             if (l != null) { l = reversible(g, nav, l, sx, sy, sz, gx, gy, gz, range, true); l.arrives = true; return l; }
             // every reachable cell of the window was looked at and none is within range: no way (not a budget that ran out)
             if (dist <= 8 || lastExhausted) { failed++; return null; }
@@ -179,6 +225,7 @@ public final class WalkPlan {
         java.util.List<Leg> refused = new java.util.ArrayList<>();
         double[] turns = {0, 0.5, -0.5, 1.0, -1.0, 1.6, -1.6, 2.4, -2.4};   // radians
         markWalked(sx, sy, sz);
+        boolean roofed = surface(g, sx, sy, sz) > sy + 1;
         for (int pass = 0; pass < 2; pass++)
         for (double a : turns) for (double f : new double[] {1.0, 0.5}) {
             double c = Math.cos(a), s = Math.sin(a);
@@ -186,7 +233,13 @@ public final class WalkPlan {
             if (seen.contains(col(tx, tz)) != (pass == 1)) { if (pass == 0) repeatsSkipped++; continue; }   // a column already walked through: last resort
             int ty = surface(g, tx, sy, tz);
             if (ty == Integer.MIN_VALUE) continue;
-            Leg l = route(g, nav, sx, sy, sz, tx, ty, tz, 1);
+            Leg l = null;
+            // under a roof (a tunnel, a cave) the way on is at the bot's own height, not on the hill above: walking only, or it digs into every hollow
+            if (roofed) {
+                int near = nearest(g, tx, sy, tz);
+                if (near != ty) { noDig = true; try { l = route(g, nav, sx, sy, sz, tx, near, tz, 1); } finally { noDig = false; } if (l != null && l.length > 1 && (oneWayOk || cameBack(g, nav, l, sx, sy, sz))) ty = near; else l = null; }
+            }
+            if (l == null) l = route(g, nav, sx, sy, sz, tx, ty, tz, 1);
             if (l == null || l.length <= 1) continue;
             // no one-way pocket: from where the leg ends the start must be reachable again (a drop into a pit is a way in, not a way on)
             boolean dug = false; for (int k = 1; k < l.length; k++) if (l.move[k] == Nav.MINE) dug = true;
@@ -313,6 +366,14 @@ public final class WalkPlan {
     }
 
     private boolean exactFirst;
+    /** Set by the caller: near means a distance (the gather's "within 4 of home"), not a square: see {@link #near}. A chest in a wall is asked for without it. */
+    public boolean round;
+    /** Within range r as the gather measures it: no more than r up or down and r + 1 away. */
+    public static boolean near(int dx, int dy, int dz, int r) { return Math.abs(dy) <= r && dx * dx + dy * dy + dz * dz <= (r + 1) * (r + 1); }
+    /** This route: no digging / to the walk's own goal, not one on the way. */
+    private boolean noDig, direct;
+    /** The first pillar search ran out of effort; look for pillars in full (the last thing tried: digging leaves the blocks for the build). */
+    private boolean pillarsCut, fullPillars;
 
     /** A route inside the window to within range of (gx,gy,gz); range 0: the very cell first, then within 2 sideways (the gather's "at home"). */
     private Leg route(Grid g, Nav nav, int sx, int sy, int sz, int gx, int gy, int gz, int range) {
@@ -323,8 +384,15 @@ public final class WalkPlan {
         return l != null ? l : route1(g, nav, sx, sy, sz, gx, gy, gz, 0);
     }
 
+    /** The search with pillars and bridges; only moves the follower makes (walk, jump, drop, swim, ladder/vine, door or gate, pillar, bridge) and no more blocks than are carried. */
+    private boolean pillars(Nav nav, int sx, int sy, int sz, int gx, int gy, int gz) {
+        if (!search(nav, sx, sy, sz, gx, gy, gz, budget, pillarRule)) return false;
+        for (int k = 1; k < nav.length; k++) { byte m = nav.move[k]; if (m != Nav.WALK && m != Nav.JUMP && m != Nav.DROP && m != Nav.SWIM && m != Nav.LADDER && m != Nav.GATE && m != Nav.PILLAR && m != Nav.BRIDGE) return false; }
+        return nav.scaffoldMoves <= blocks - 2;
+    }
+
     private Leg route1(Grid g, Nav nav, int sx, int sy, int sz, int gx, int gy, int gz, int range) {
-        lastMineCut = false;
+        lastMineCut = false; lastExhausted = false;   // (each goal by its own search: the verdict of the one before refused the next)
         if (!g.in(sx, sy, sz)) return null;
         IntArrayList goals = new IntArrayList();
         int r = Math.max(0, range);
@@ -334,6 +402,7 @@ public final class WalkPlan {
         int rx = r == 0 ? (exactFirst || range < 0 ? 0 : 2) : r, ylo = range < 0 ? gy - 1 : r == 0 ? gy : gy - r - 1, yhi = r == 0 ? gy + 1 : gy + r + 1;
         for (int y = ylo; y <= yhi; y++) for (int z = gz - rx; z <= gz + rx; z++) for (int x = gx - rx; x <= gx + rx; x++) {
             if (r == 0 && (x - gx) * (x - gx) + (z - gz) * (z - gz) > 6) continue;   // (the gather's "at home" is 2.5 round, not a square: a corner cell 2,2 off is not home)
+            if (round && direct && r > 0 && !near(x - gx, y - gy, z - gz, r)) continue;
             if (!g.in(x, y, z) || g.stand16(x, y, z) < 0 && !(swim && g.swimCell(x, y, z))) continue;   // (a swim cell is a place to be too: a lake in the way of a far goal)
             goals.add(g.idx(x, y, z));
         }
@@ -341,7 +410,7 @@ public final class WalkPlan {
             // a goal in the air (a raised home: the cell over a pillar not built yet): the cell itself, reached by pillaring up to it
             for (int y = gy; y <= gy + 1; y++) if (g.in(gx, y, gz) && g.passable(gx, y, gz) && g.passable(gx, y + 1, gz) && pillarRule.ok(gx, y - 1, gz)) goals.add(g.idx(gx, y, gz));
         }
-        if (goals.isEmpty() && mineRule != null && r > 0) {
+        if (goals.isEmpty() && mineRule != null && !noDig && r > 0) {
             // nowhere to stand as it is (a trunk whose own leaves hang at head height, solid rock): the cells to stand in once dug free, not the goal block itself
             for (int y = ylo; y <= yhi; y++) for (int z = gz - rx; z <= gz + rx; z++) for (int x = gx - rx; x <= gx + rx; x++)
                 if (!(x == gx && y == gy && z == gz) && g.in(x, y, z) && digStand(g, x, y, z)) goals.add(g.idx(x, y, z));
@@ -352,18 +421,21 @@ public final class WalkPlan {
         nav.goalAny = java.util.Arrays.copyOf(goals.toIntArray(), use);
         int k0 = nav.goalAny[0];
         boolean ok = false;
-        if (blocks >= 4) {
+        if (blocks >= 4 && !noDig) {
             nav.scaffoldPenalty = 30;   // a last resort next to walking round
-            ok = search(nav, sx, sy, sz, g.xOf(k0), g.yOf(k0), g.zOf(k0), budget, pillarRule);
-            if (ok) {
-                // only moves the follower makes: walk, jump, drop, swim, ladder/vine, door or gate, pillar; and not more blocks than are carried
-                for (int k = 1; k < nav.length && ok; k++) { byte m = nav.move[k]; if (m != Nav.WALK && m != Nav.JUMP && m != Nav.DROP && m != Nav.SWIM && m != Nav.LADDER && m != Nav.GATE && m != Nav.PILLAR && m != Nav.BRIDGE) ok = false; }
-                if (ok && nav.scaffoldMoves > blocks - 2) ok = false;
-            }
-            nav.scaffoldPenalty = 0;
+            nav.effort = fullPillars ? 60 : 1;
+            ok = pillars(nav, sx, sy, sz, g.xOf(k0), g.yOf(k0), g.zOf(k0));
+            if (!ok && !nav.exhausted) pillarsCut = true;
+            nav.effort = 1; nav.scaffoldPenalty = 0;
         }
+        if (fullPillars && !ok) { nav.goalAny = null; return null; }
         if (!ok) ok = search(nav, sx, sy, sz, g.xOf(k0), g.yOf(k0), g.zOf(k0), budget, null);
-        if (!ok && mineRule != null) {
+        if (!ok && mineRule == null && direct && thorough && !nav.exhausted) {
+            // the way round inside the window is longer than the search's effort (400 + 80 a block): looked for once more in full, or "no way" would be the answer
+            nav.effort = 60; longSearches++;
+            try { ok = search(nav, sx, sy, sz, g.xOf(k0), g.yOf(k0), g.zOf(k0), budget, null); } finally { nav.effort = 1; }
+        }
+        if (!ok && mineRule != null && !noDig) {
             // digging: stairs up through the hill, a shaft down; the cells it breaks are the follower's to break (a MINE step is a move whose cells are in the way)
             nav.mine = mineRule; nav.extra = cStairs; nav.effort = 60;
             java.util.List<Long> tmp = new java.util.ArrayList<>();
@@ -464,7 +536,13 @@ public final class WalkPlan {
 
     /** The y of the highest standable cell in column (x,z) of the window near height yRef, or MIN_VALUE. */
     private int surface(Grid g, int x, int yRef, int z) {
-        for (int y = yRef + UP - 2; y >= yRef - DOWN + 1; y--) if (g.in(x, y, z) && (g.stand16(x, y, z) >= 0 || swim && g.swimCell(x, y, z))) return y;
+        for (int y = yRef + up() - 2; y >= yRef - down() + 1; y--) if (g.in(x, y, z) && (g.stand16(x, y, z) >= 0 || swim && g.swimCell(x, y, z))) return y;
+        return Integer.MIN_VALUE;
+    }
+
+    /** The cell of column (x,z) one can stand in that is nearest to height yRef. */
+    private int nearest(Grid g, int x, int yRef, int z) {
+        for (int d = 0; d < up(); d++) for (int s = 1; s >= (d == 0 ? 1 : -1); s -= 2) { int y = yRef + s * d; if (g.in(x, y, z) && (g.stand16(x, y, z) >= 0 || swim && g.swimCell(x, y, z))) return y; }
         return Integer.MIN_VALUE;
     }
 
@@ -504,7 +582,7 @@ public final class WalkPlan {
     private Grid window(int sx, int sy, int sz, int gx, int gy, int gz) {
         if (roundStart) { gx = sx; gz = sz; }
         int cx = sx + clamp(gx - sx, -HALF / 2, HALF / 2), cz = sz + clamp(gz - sz, -HALF / 2, HALF / 2);
-        int x0 = cx - HALF, z0 = cz - HALF, y0 = sy - DOWN, n = 2 * HALF, ny = DOWN + UP;
+        int x0 = cx - HALF, z0 = cz - HALF, y0 = sy - down(), n = 2 * HALF, ny = down() + up();
         if (cGrid != null && Math.abs(cGrid.x0 - x0) <= 4 && Math.abs(cGrid.y0 - y0) <= 2 && Math.abs(cGrid.z0 - z0) <= 4 && cGrid.swimOn == swim && now - cAt <= cacheTicks && cGrid.in(sx, sy, sz)) { windowsReused++; return cGrid; }
         windowsRead++;
         // the box the grid wants to hold: the start cell

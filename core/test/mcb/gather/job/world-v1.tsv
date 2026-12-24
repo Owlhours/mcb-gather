@@ -1,0 +1,6 @@
+mcb-world	1
+world	singleplayer:new world
+place	chest@minecraft:overworld@118,64,-338	chest	minecraft:overworld	118 64 -338	bot:Builder1	3f0c9a52	1766361600000	use=supply
+place	farm@minecraft:overworld@90,63,-300,98,66,-292	farm	minecraft:overworld	90 63 -300 98 66 -292	bot:Builder1	-	1766361600000	gate=94 64 -300	animals=minecraft:sheep
+place	portal@minecraft:overworld@96,64,-560,97,66,-560	portal	minecraft:overworld	96 64 -560 97 66 -560	bot:Builder1	-	1766361600000	to=minecraft:the_nether 12 70 -70
+end

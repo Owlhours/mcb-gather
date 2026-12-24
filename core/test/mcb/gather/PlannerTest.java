@@ -36,7 +36,9 @@ class PlannerTest {
 
     static Planner planner() { return planner(Map.of()); }
 
-    static Planner planner(Map<String, Integer> moreFuel) {
+    static Planner planner(Map<String, Integer> moreFuel) { return planner(moreFuel, false); }
+
+    static Planner planner(Map<String, Integer> moreFuel, boolean webs) {
         List<Recipe> r = new ArrayList<>();
         r.add(Recipe.craft("oak_planks", true, "oak_planks", 4, n(1, List.of("oak_log"))));
         r.add(Recipe.craft("birch_planks", true, "birch_planks", 4, n(1, List.of("birch_log"))));
@@ -83,7 +85,9 @@ class PlannerTest {
         fuel.put("coal", 1600); fuel.put("charcoal", 1600); fuel.put("oak_planks", 300); fuel.put("birch_planks", 300); fuel.put("oak_log", 300);
         fuel.put("stick", 100); fuel.put("wooden_pickaxe", 200); fuel.put("crafting_table", 300);
         fuel.putAll(moreFuel);
-        return new Planner(r, Sources.sources(tools), fuel);
+        r.add(Recipe.craft("shears", true, "shears", 1, n(2, List.of("iron_ingot"))));
+        r.add(Recipe.craft("stone_sword", false, "stone_sword", 1, cat(n(2, List.of("cobblestone")), n(1, List.of("stick")))));
+        return new Planner(r, Sources.sources(tools, webs), fuel);
     }
 
     static Map<String, Integer> m(Object... kv) {
@@ -497,6 +501,38 @@ class PlannerTest {
             simulate(p, m(goal, 1), new HashMap<>(), Set.of());
         }
         for (String item : Sources.CHANCE) assertTrue(p.sources().containsKey(item), item);
+    }
+
+    /** (-Dmcbc.webs) A web is cut with shears; an iron pickaxe digs the way down to it and home (a stone one broke 50 below home). */
+    @Test void websAreCutWithShearsAndReachedWithAnIronPickaxe() {
+        Planner p = planner(Map.of(), true);
+        Plan plan = p.plan(m("cobweb", 4), m(), m(), Set.of(), Set.of());
+        assertTrue(plan.cannot().isEmpty(), plan.cannot().toString());
+        assertEquals(1, crafted(plan, "shears"), plan.steps().toString());
+        assertEquals(1, crafted(plan, "iron_pickaxe"), plan.steps().toString());
+        assertEquals(0, crafted(plan, "stone_sword"), plan.steps().toString());
+        simulate(p, m("cobweb", 4), new HashMap<>(), Set.of());
+    }
+
+    /** (-Dmcbc.webs) The same web gives string when a sword cuts it: no shears then, and the wool is made from it. */
+    @Test void stringIsCutFromWebsWithASword() {
+        Planner p = planner(Map.of(), true);
+        Plan plan = p.plan(m("string", 2, "white_wool", 1), m(), m(), Set.of(), Set.of());
+        assertTrue(plan.cannot().isEmpty(), plan.cannot().toString());
+        assertEquals(1, crafted(plan, "stone_sword"), plan.steps().toString());
+        assertEquals(0, crafted(plan, "shears"), plan.steps().toString());
+        assertEquals(1, crafted(plan, "iron_pickaxe"), plan.steps().toString());
+        simulate(p, m("string", 2, "white_wool", 1), new HashMap<>(), Set.of());
+        Source web = p.sources().get("cobweb"), string = p.sources().get("string");
+        assertTrue(Sources.web(web) && Sources.web(string) && !Sources.web(p.sources().get("sand")));
+        for (Source s : List.of(web, string)) for (String t : s.tools()) assertFalse(Sources.wrongTools(s).contains(t), t);
+        assertTrue(Sources.wrongTools(string).contains("shears") && Sources.wrongTools(web).contains("stone_sword"));
+        assertTrue(Sources.wrongTools(p.sources().get("sand")).isEmpty());
+    }
+
+    @Test void withoutTheSwitchWebsAndStringCannotBeHad() {
+        Plan plan = planner().plan(m("cobweb", 4, "string", 2), m(), m(), Set.of(), Set.of());
+        assertEquals(Set.of("cobweb", "string"), plan.cannot().keySet());
     }
 
     @Test void storedSaplingsAreNotBurnt() {

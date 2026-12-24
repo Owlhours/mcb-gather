@@ -22,8 +22,8 @@ class GatherEntrypointTest {
 
     @Test void itsCommandsAreInTheBuilders() {
         var names = EntrypointTest.names();
-        assertTrue(names.containsAll(EntrypointTest.BUILDER) && names.containsAll(java.util.List.of("gather", "base", "seed")), names.toString());
-        assertEquals(EntrypointTest.BUILDER.size() + 3, names.size(), names.toString());
+        assertTrue(names.containsAll(EntrypointTest.BUILDER) && names.containsAll(java.util.List.of("gather", "nether", "base", "seed")), names.toString());
+        assertEquals(EntrypointTest.BUILDER.size() + 4, names.size(), names.toString());
         TestCommands c = EntrypointTest.start();
         assertEquals(0, c.run("mcbc gather nosuchfile"));
         assertTrue(c.refused.removeLast().startsWith("[MCB] no schematic nosuchfile in "));
@@ -34,7 +34,7 @@ class GatherEntrypointTest {
 
     @Test void theHooksAreFilledOnce() {
         EntrypointTest.start();
-        assertEquals("2 1 1 1", Hooks.TICK.size() + " " + Hooks.EVENTS.size() + " " + Hooks.CONFIG_LOADED.size() + " " + Hooks.HOLDERS.size());
+        assertEquals("3 1 1 1", Hooks.TICK.size() + " " + Hooks.EVENTS.size() + " " + Hooks.CONFIG_LOADED.size() + " " + Hooks.HOLDERS.size());
         assertEquals(tactical() && EntrypointTest.left == 0 ? 1 : 0, Hooks.OTHERS.size());
         assertNull(Hooks.other());
         assertFalse(GameTime.byTicks.test(Minecraft.getInstance()));   // (no step clock in this JVM)
@@ -54,8 +54,8 @@ class GatherEntrypointTest {
     /** Its two settings stand in the builder's file, are read again by /mcbc reload and written by /mcbc base. */
     @Test void itsSettingsStayInTheBuildersFile() throws Exception {
         TestCommands c = EntrypointTest.start();
-        assertEquals("48 24", EntrypointTest.settings().getProperty("baseRadius") + " " + EntrypointTest.settings().getProperty("baseMargin"));
-        assertEquals(16, EntrypointTest.settings().size());
+        assertEquals("48 24 off", EntrypointTest.settings().getProperty("baseRadius") + " " + EntrypointTest.settings().getProperty("baseMargin") + " " + EntrypointTest.settings().getProperty("record"));
+        assertEquals(17, EntrypointTest.settings().size());
         assertEquals(1, c.run("mcbc base 30"));
         assertEquals("[MCB] gathering uses the containers within 30 blocks", c.said.removeLast());
         assertEquals("30 24", EntrypointTest.settings().getProperty("baseRadius") + " " + EntrypointTest.settings().getProperty("baseMargin"));
@@ -64,7 +64,7 @@ class GatherEntrypointTest {
         assertEquals(1, c.run("mcbc reload"));
         assertEquals("12 4", GatherConfig.baseRadius + " " + GatherConfig.baseMargin);
         assertEquals("12 4 17.0", EntrypointTest.settings().getProperty("baseRadius") + " " + EntrypointTest.settings().getProperty("baseMargin") + " " + EntrypointTest.settings().getProperty("hostileRadius"));
-        assertEquals(16, EntrypointTest.settings().size());
+        assertEquals(17, EntrypointTest.settings().size());
         assertNotNull(EntrypointTest.settings().getProperty("autoFill"));
     }
 }
