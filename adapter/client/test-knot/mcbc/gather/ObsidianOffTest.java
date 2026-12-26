@@ -18,11 +18,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
-/** Making obsidian is off for builds; and what a kit run and its steps leave behind. */
+/** Making obsidian for builds switched off (-Dmcbc.obsidian=false); and what a kit run and its steps leave behind. */
 class ObsidianOffTest {
     private static final BlockPos AT = new BlockPos(8, 80, 8);
 
-    @AfterEach void end() { OwnWalk.cancel(); RunFixture.end(); }
+    @AfterEach void end() { System.clearProperty("mcbc.obsidian"); OwnWalk.cancel(); RunFixture.end(); }
 
     private static void carry(Minecraft mc, Item... items) { int i = 0; for (Item it : items) mc.player.getInventory().setItem(i++, new ItemStack(it)); }
 
@@ -33,7 +33,7 @@ class ObsidianOffTest {
 
     /** The chest with the build's obsidian is gone: the run ends and says so, it does not go and make some. */
     @Test void aBuildDoesNotMakeObsidianMidRun() {
-        Assumptions.assumeFalse(Boolean.getBoolean("mcbc.obsidian"));
+        System.setProperty("mcbc.obsidian", "false");
         Minecraft mc = TestWorld.fresh(AT);
         level(mc);
         Storage st = new Storage(AT, 16);

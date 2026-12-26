@@ -45,6 +45,16 @@ class BlockDropsTest {
         assertTrue(drops(Blocks.BIRCH_LOG, Items.BIRCH_LOG));
     }
 
+    /** The roll's netherite pickaxe gets no leaves block; the sheared one lying is walked to all the same. */
+    @Test
+    void leavesAreADropOfLeaves() {
+        TestClient.install(true);
+        // (off: the loot roll alone; asked directly, as Baritone keeps its first answer)
+        System.setProperty("mcbc.shears", "off");
+        try { assertFalse(BlockDrops.of(Blocks.BIRCH_LEAVES, TestServer.get()).stream().anyMatch(s -> s.is(Items.BIRCH_LEAVES))); } finally { System.clearProperty("mcbc.shears"); }
+        assertTrue(drops(Blocks.SPRUCE_LEAVES, Items.SPRUCE_LEAVES));   // (on, the default)
+    }
+
     /** What was answered on somebody else's server (which tells no loot tables) is not kept for one's own world. */
     @Test
     void afterAServerOfSomebodyElseOnesOwnWorldIsAskedAgain() {

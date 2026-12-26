@@ -17,6 +17,9 @@ import net.minecraft.world.phys.BlockHitResult;
  * the base is refused, and so is every block placed there (except next to the build box under the open sky, where the
  * run puts its stations and its chest). While the run looks into the containers, nothing is broken or placed anywhere.
  *
+ * <p>The named farms of the world ({@link FarmStore}) are protected like the base, in their boxes and what is kept round them
+ * ({@link mcb.gather.Farm#kept}), whether or not there is a base. The one exception is a harvest's own breaks ({@link #harvest}).</p>
+ *
  * <p>Baritone is first kept from trying (no breaking or placing while the player is in the base); this guard is what
  * holds if it tries anyway.
  * Round containers the survey could not reach ({@link ChestGuard}) nothing built is broken and nothing is put down;
@@ -55,6 +58,15 @@ public final class BaseGuard {
         everywhere = false;
         placeMin = placeMax = null;
     }
+    /** What is kept of the world's named farms, as they were when the guard was made (they are not changed while a run holds the player). */
+    final List<mcb.gather.Farm> farms = FarmStore.kept();
+    /** The farm whose harvest this guard is up for (its canes on canes may be broken), and how the harvest sees the world. */
+    mcb.gather.Farm harvest;
+    mcb.gather.CaneHarvest.World canes;
+
+    /** Blocks of the base that may be broken after all: the run is shut into a pocket (a cave-in) and this is the natural
+     *  terrain round it ({@link ShutIn}). Empty at any other time. */
+    volatile java.util.Set<BlockPos> dugOut = java.util.Set.of();
 
     BaseGuard(int x0, int z0, int x1, int z1, boolean everywhere, BlockPos placeMin, BlockPos placeMax) {
         this.x0 = x0; this.z0 = z0; this.x1 = x1; this.z1 = z1;
@@ -73,7 +85,10 @@ public final class BaseGuard {
 
     static void set(BaseGuard g) { active = g; }
 
-    static void clear() { active = null; }
+    static void clear() { active = null; ownBox = null; escape = null; }
+
+    /** A shulker box the run set down itself ({@link ShulkerCache}): it may be broken again wherever it stands. */
+    static volatile BlockPos ownBox;
 
     static BaseGuard active() { return active; }
 
@@ -89,6 +104,15 @@ public final class BaseGuard {
     boolean inBase(int x, int y, int z) {
         if (cells != null) return cells.contains(new BlockPos(x, y, z));
         return inBase(x, z) && mcb.gather.BaseArea.blockInHeights(y, yLo, yHi);
+    }
+
+    /** The bot digs its way out of a pit beside the base (GatherRun.stuckInStrip). */
+    static volatile boolean diggingOut;
+
+    /** While it does, a block of the base: Baritone may break then, and would plan through the base, where every break is refused (its path search asks, on its own thread). */
+    public static boolean notThisWay(int x, int y, int z) {
+        BaseGuard g = active;
+        return diggingOut && g != null && g.inBase(x, y, z);
     }
 
     /** In a zone round an unreached container now (Baritone's path search asks, on its own thread). */
@@ -121,6 +145,32 @@ public final class BaseGuard {
         return inBase(p.getX(), p.getY(), p.getZ()) || chests.covers(p.getX(), p.getY(), p.getZ());
     }
 
+    boolean inFarm(int x, int y, int z) {
+        return mcb.gather.Farm.at(farms, x, y, z) != null;
+    }
+
+    /** Nothing may be broken at the cell (the harvest's own canes apart). */
+    boolean protects(int x, int y, int z) {
+        return everywhere || inBase(x, y, z) || inFarm(x, y, z);
+    }
+
+    /** The farm of the guard now up whose kept volume is within {@code pad} of p (that volume, under the farm's name), or null. */
+    static mcb.gather.Farm farmNear(BlockPos p, int pad) {
+        BaseGuard g = active;
+        if (g != null) for (mcb.gather.Farm f : g.farms) if (f.near(p.getX(), p.getY(), p.getZ(), pad)) return f;
+        return null;
+    }
+
+    private boolean harvests(BlockPos p) {
+        if (harvest != null && mcb.gather.Farm.TREES.equals(harvest.kind()))   // (a tree farm: its logs, nothing else)
+            return harvest.contains(p.getX(), p.getY(), p.getZ()) && (net.minecraft.client.Minecraft.getInstance().level.getBlockState(p).is(net.minecraft.tags.BlockTags.LOGS)
+                // (and leaves: a short oak's are cut, once, where a drop lies behind them)
+                || net.minecraft.client.Minecraft.getInstance().level.getBlockState(p).is(net.minecraft.tags.BlockTags.LEAVES));
+        if (harvest != null && mcb.gather.Farm.COBBLE.equals(harvest.kind()))   // (a generator: what forms in its box)
+            return harvest.contains(p.getX(), p.getY(), p.getZ()) && FarmRun.formed(net.minecraft.client.Minecraft.getInstance(), p);
+        return harvest != null && mcb.gather.CaneHarvest.mayBreak(harvest, canes, p.getX(), p.getY(), p.getZ());
+    }
+
     /** (own walker) Would a block put down at p be allowed by the guard? */
     boolean placeOk(BlockPos p) {
         // as allowsUse decides for a block put down at p (the open-sky rule inside the base included)
@@ -135,7 +185,7 @@ public final class BaseGuard {
     }
 
     private boolean placeAllowed(BlockPos p) {
-        if (everywhere) return false;
+        if (everywhere || inFarm(p.getX(), p.getY(), p.getZ())) return false;
         if (!guarded(p)) return true;
         return placeMin != null && p.getX() >= placeMin.getX() && p.getX() <= placeMax.getX() && p.getY() >= placeMin.getY() - climbDepth
             && p.getY() <= placeMax.getY() && p.getZ() >= placeMin.getZ() && p.getZ() <= placeMax.getZ();
@@ -150,13 +200,13 @@ public final class BaseGuard {
     /** Whether the guard would refuse a break at p (without counting it): the own miner leaves those alone. */
     public static boolean wouldRefuse(BlockPos p) {
         BaseGuard g = active;
-        return built(p) || g != null && (g.everywhere || g.guarded(p) || g.chests.holds(p.getX(), p.getY(), p.getZ()));
+        return built(p) || g != null && (g.everywhere || g.guarded(p) && !p.equals(ownBox) && !g.dugOut.contains(p) || g.chests.holds(p.getX(), p.getY(), p.getZ()) || g.inFarm(p.getX(), p.getY(), p.getZ())) && !g.harvests(p);
     }
 
     /** Whether {@link #allowsBreak} would refuse a break at p, without counting it (natural ground beside an unreached container may be broken). */
     static boolean refusesBreak(BlockPos p) {
         BaseGuard g = active;
-        return built(p) || g != null && (g.everywhere || g.inBase(p.getX(), p.getY(), p.getZ()) || chestForbids(p));
+        return built(p) || g != null && (g.everywhere || g.inBase(p.getX(), p.getY(), p.getZ()) && !p.equals(ownBox) && !g.dugOut.contains(p) || g.inFarm(p.getX(), p.getY(), p.getZ()) || chestForbids(p));
     }
 
     /** Whether the guard up now keeps this very cell (the shell in the Nether; never a base): Baritone's planner asks, from its own thread. */
@@ -165,12 +215,33 @@ public final class BaseGuard {
         return g != null && g.cells != null && g.cells.contains(new BlockPos(x, y, z));
     }
 
+    /** The one block being dug to get away from lava (GatherRun.escapeTick, which asks {@link #escapeOk} anew every tick), or null. */
+    static volatile BlockPos escape;
+
+    /**
+     * Lava has reached the bot and there is no other way out: natural ground may be broken, in the base too. Never anything built, no
+     * container, nothing of a standing build or a kept shell, and no block that something built hangs on or stands on.
+     */
+    static boolean escapeOk(net.minecraft.world.level.Level level, BlockPos p) {
+        BaseGuard g = active;
+        if (built(p) || g != null && (g.cells != null || g.chests.holds(p.getX(), p.getY(), p.getZ()))) return false;
+        BlockState s = level.getBlockState(p);
+        if (!mcbc.GatherBridge.natural(s) || s.getMenuProvider(level, p) != null || s.getDestroySpeed(level, p) < 0) return false;
+        for (net.minecraft.core.Direction d : net.minecraft.core.Direction.values()) {
+            BlockPos q = p.relative(d);
+            BlockState n = level.getBlockState(q);
+            if (!n.isAir() && !n.canBeReplaced() && !mcbc.GatherBridge.natural(n) && !n.isCollisionShapeFullBlock(level, q)) return false;
+        }
+        return true;
+    }
+
     /** Whether the client may break the block at {@code p} now. */
     public static boolean allowsBreak(BlockPos p) {
+        if (p.equals(escape)) return true;
         if (built(p)) return refuse(p);
         BaseGuard g = active;
         if (g == null) return true;
-        if (g.everywhere || g.inBase(p.getX(), p.getY(), p.getZ()) || chestForbids(p)) return refuse(p);
+        if ((g.everywhere || g.inBase(p.getX(), p.getY(), p.getZ()) && !p.equals(ownBox) && !g.dugOut.contains(p) || g.inFarm(p.getX(), p.getY(), p.getZ()) || chestForbids(p)) && !g.harvests(p)) return refuse(p);
         return true;
     }
 
@@ -201,6 +272,9 @@ public final class BaseGuard {
         BlockPos target = s.canBeReplaced() ? pos : pos.relative(hit.getDirection());
         if (built(target)) return refuse(target);
         if (g == null) return true;
+        // (a tree farm's replanting: a sapling into an empty cell of its box, the one thing its harvest puts down)
+        if (g.harvest != null && mcb.gather.Farm.TREES.equals(g.harvest.kind()) && g.harvest.contains(target.getX(), target.getY(), target.getZ())
+            && ((BlockItem) player.getItemInHand(hand).getItem()).getBlock() instanceof net.minecraft.world.level.block.SaplingBlock) return true;
         if (g.placeAllowed(target) && (g.everywhere || !g.guarded(target) || mc.level.canSeeSky(target))) {
             if (g.inBase(target.getX(), target.getY(), target.getZ())) PLACED.add(target.immutable());
             return true;

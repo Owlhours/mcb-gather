@@ -90,6 +90,8 @@ final class OwnMine {
         BitSet w = new BitSet();
         blockList = List.copyOf(blocks);
         logStep = false; stoneStep = false;
+        // (leaves high in a tree: the sheared block is walked onto like a log's drop)
+        shearStep = wantedItems.stream().anyMatch(i -> mcb.gather.Sources.SHEARED.contains(GameFacts.id(i)));
         for (Block b : blocks) {
             String n = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(b).getPath();
             if (n.endsWith("_log")) logStep = true;
@@ -277,7 +279,7 @@ final class OwnMine {
                 if (mcb.gather.AnswerWait.dropPending(++answerT, mcbc.Answers.settled(mc), mcbc.Answers.LATE)) { t = 0; return; }
                 if (t <= 2) return;
                 // a drop still lying near the broken block (it fell into a hole or onto a ledge): walk onto it
-                drop = (PICKUP_WALK || logStep) && lastBroken != null && !lastBroken.equals(pickedFor) ? dropNear(mc, lastBroken) : null;
+                drop = (PICKUP_WALK || logStep || shearStep) && lastBroken != null && !lastBroken.equals(pickedFor) ? dropNear(mc, lastBroken) : null;
                 if (drop != null) { pickedFor = lastBroken; OwnWalk.walkTo(drop); s = S.PICKUP; t = 0; pickups++; return; }
                 s = S.FIND; t = 0;
             }
@@ -339,7 +341,8 @@ final class OwnMine {
     static long pickups, chained;
     /** A log step: a lost log costs a 3-4 s bare-hand break, a walk onto it less (for dirt and stone the walk lost time). */
     private static boolean logStep;
-    /** A stone or ore step: the only kind worth a tunnel (dirt, sand, logs are on the surface; seen: an 18-cell staircase down to buried dirt 13 below home). */
+    private static boolean shearStep;
+    /** A stone or ore step: the only kind worth a tunnel (dirt, sand, logs are on the surface: seen: an 18-cell staircase down to buried dirt 13 below home). */
     private static boolean stoneStep;
     private static int returnT;
     private static int attackFrom = 3, walkGainT, walkFails;

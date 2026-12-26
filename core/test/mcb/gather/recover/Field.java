@@ -136,8 +136,14 @@ final class Field {
                 inv.merge(m.recipe().output(), m.times(), Integer::sum);
             }
             case Step.Fill f -> throw new AssertionError("no plan here has " + s);
+            case Step.Hunt h -> {
+                if (has(h.tool()) == 0) throw new AssertionError("no " + h.tool() + " for " + s + ", carried " + inv);
+                inv.merge(h.item(), h.count(), Integer::sum);
+            }
             case Step.Obsidian o -> throw new AssertionError("no plan here has " + s);
+            case Step.Strip sp -> throw new AssertionError("no plan here has " + s);
             case Step.Trip t -> throw new AssertionError("no plan here has " + s);
+            case Step.Harden h -> throw new AssertionError("no plan here has " + s);
         }
         return null;
     }
@@ -181,6 +187,7 @@ final class Field {
                 case Step.Gather g -> dig.get(r.nextInt(dig.size())).formatted(g.label());
                 case Step.Craft c -> craft.get(r.nextInt(craft.size()));
                 case Step.Smelt m -> smelt.get(r.nextInt(smelt.size()));
+                case Step.Hunt h -> "a text nobody has seen";
                 default -> null;   // (no plan here has the rest)
             };
         };

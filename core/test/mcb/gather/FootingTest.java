@@ -32,6 +32,12 @@ class FootingTest {
         }
     }
 
+    @Test void spareIsWhatLiesAboveTheFloors() {
+        assertEquals(20, Footing.spare(Map.of("dirt", 30, "cobblestone", 20), Map.of("dirt", 32)));
+        assertEquals(5, Footing.spare(Map.of("dirt", 37), Map.of("dirt", 32)));
+        assertEquals(0, Footing.spare(Map.of(), Map.of("dirt", 32)));
+    }
+
     @Test void spareCobblestoneBeforeTheBuildsDirt() {
         put(2, "dirt", 32); put(5, "cobblestone", 20);
         climb(9, Map.of("dirt", 32));

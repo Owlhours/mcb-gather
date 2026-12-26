@@ -28,15 +28,15 @@ final class NetherWatch {
 
     final NetherLimits limits;
     final BaseGuard guard;
-    private final Item item;
+    private final java.util.List<Item> items;
     private final Set<BlockPos> shell = new HashSet<>();
     private int t;
     private boolean fort;
 
-    NetherWatch(PortalPlan plan, int column, int side, Item item) {
-        this.item = item;
+    NetherWatch(PortalPlan plan, int column, int side, java.util.List<Item> items) {
+        this.items = items;
         PortalPlan.Cell mid = plan.w(1, 1, 0), land = plan.landing(column, side);
-        limits = new NetherLimits(mcbc.GameTime.CLOCK, new Cell(mid.x(), mid.y(), mid.z()));
+        limits = new NetherLimits(mcbc.GameTime.CLOCK, new Cell(mid.x(), mid.y(), mid.z())).after(items.stream().map(GameFacts::id).toList());
         for (PortalPlan.Cell c : plan.frameBox()) shell.add(pos(c));
         List<PortalPlan.Stage> st = plan.shellStages(column, side, true);
         for (PortalPlan.Stage s : st.subList(1, st.size())) for (PortalPlan.Cell c : s.wants().keySet()) shell.add(pos(c));   // (the first is the walkway to build from: nothing to keep)
@@ -64,8 +64,9 @@ final class NetherWatch {
     String home(Minecraft mc) {
         LocalPlayer p = mc.player;
         if (t++ % 20 == 0) fort = fortNear(mc, p.blockPosition(), NetherLimits.FORT);
-        int blocks = 0, uses = NetherRun.pickaxeUses(p), room = GatherRun.topUp(p, item) + Chests.freeSlots(p) * item.getDefaultMaxStackSize();
-        for (int i = 0; i < 36; i++) { ItemStack s = p.getInventory().getItem(i); if (!s.is(item) && NetherRun.blastProof(s)) blocks += s.getCount(); }
+        int blocks = 0, uses = NetherRun.pickaxeUses(p), room = Chests.freeSlots(p) * 64;
+        for (Item item : items) room += GatherRun.topUp(p, item);
+        for (int i = 0; i < 36; i++) { ItemStack s = p.getInventory().getItem(i); if (!items.contains(s.getItem()) && NetherRun.blastProof(s)) blocks += s.getCount(); }
         return limits.home(p.getX(), p.getY(), p.getZ(), blocks, uses, room, fort);
     }
 

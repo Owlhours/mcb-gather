@@ -38,8 +38,11 @@ public final class Progress {
         for (Step s : plan.steps()) {
             c += switch (s) {
                 case Step.Gather g -> g.count() * g.source().cost();
+                case Step.Hunt h -> h.count() * 4;
+                case Step.Strip sp -> sp.count();
                 case Step.Craft x -> x.times();
                 case Step.Smelt x -> x.times();
+                case Step.Harden x -> x.times();
                 case Step.Take t -> t.count() / 64.0;
                 case Step.Fill f -> f.count();
                 case Step.Obsidian o -> o.count();

@@ -208,6 +208,7 @@ class StationMenusTest {
         r.block(f, Blocks.FURNACE).open(f);
         assertEquals("ok", run(r, action(run(r, Map.of()), smelt("stone", 100, "coal", 13), true), 20000));
         assertEquals(64, r.has(Items.STONE));
+        facts.planner.maxFurnaces = 1;   // (what is asked here is the fuel; over one, 36 stone are worth three more furnaces)
         var next = facts.planner.plan(Map.of("stone", 100), GatherRun.carried(r.client), Set.of("furnace"), null);
         assertEquals("[smelt 36 stone (fuel 5 coal)]", next.steps().toString());
     }

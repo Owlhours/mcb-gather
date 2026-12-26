@@ -37,10 +37,19 @@ public final class Storage {
         final BlockPos other;
         final String kind;
         final Map<Item, Integer> items = new HashMap<>();
-        /** A registered supply container (the build fetches the build's own blocks from it). */
+        /** A registered supply container the build at this site can use (it fetches the build's own blocks from it). */
         boolean supply;
+        /** The bot may take from it : the player named it, or it is a natural chest (dungeon, village ...). The
+         *  player's other containers are never opened. */
+        boolean given = true;
+        /** On the player's supply list. */
+        boolean named;
+        /** Not the player's: nobody has opened it yet (it still has its loot table). */
+        boolean natural;
         /** The chest this run put down at the build site. */
         boolean depot;
+        /** A cache bulk gathering filled ({@link Bulk}): never part of the base, and not taken from while {@link Storage#cachesClosed}. */
+        boolean cache;
         boolean read;
         /** The bot stood where it could click it (it may still not have opened). */
         boolean reached;
@@ -60,7 +69,7 @@ public final class Storage {
 
         int count(Item i) { return items.getOrDefault(i, 0); }
 
-        boolean usable() { return read && skipped == null; }
+        boolean usable() { return given && read && skipped == null; }
 
         public String where() { return kind + " " + pos.getX() + " " + pos.getY() + " " + pos.getZ(); }
 
@@ -78,6 +87,8 @@ public final class Storage {
     final mcb.gather.GameTimers.Survey made = new mcb.gather.GameTimers.Survey(mcbc.GameTime.CLOCK);
     /** The world it was made in (null: not known). */
     private java.lang.ref.WeakReference<Object> world;
+    /** Bulk gathering is still gathering: what the caches hold is neither offered to the plan nor taken. */
+    boolean cachesClosed;
     /** The base sideways (inclusive); valid when {@link #hasBase}. */
     int x0, z0, x1, z1;
     boolean hasBase;
@@ -122,7 +133,56 @@ public final class Storage {
             }
         }
         st.boxes.sort(Comparator.comparingDouble(b -> b.pos.distSqr(center)));
+        for (Box b : st.boxes) { b.named = named(b); b.given = b.named || takeAll(); }
+        st.askNatural(mc);
         return st;
+    }
+
+    /** -Dmcbc.takeFrom=all (MCBC_TAKE_FROM): from every container found, else only from those given. */
+    static boolean takeAll() { return "all".equalsIgnoreCase(System.getProperty("mcbc.takeFrom", System.getenv().getOrDefault("MCBC_TAKE_FROM", "given"))); }
+
+    private static boolean named(Box b) { return mcbc.McbcBridge.supplies().stream().anyMatch(b::at); }
+
+    /** Which containers nobody has opened yet, as the game's own server knows it (null: asked nobody, or answered and taken in). */
+    private java.util.concurrent.CompletableFuture<java.util.Set<BlockPos>> naturalQ;
+    private int naturalT;
+
+    private void askNatural(Minecraft mc) {
+        var server = mc.getSingleplayerServer();
+        if (server == null || mc.level == null) return;
+        List<BlockPos> ask = new ArrayList<>();
+        for (Box b : boxes) if (!b.named) ask.add(b.pos);   // (with takeFrom=all too: the guard asks which are natural)
+        var dim = mc.level.dimension();
+        if (!ask.isEmpty()) naturalQ = server.submit(() -> {
+            java.util.Set<BlockPos> out = new java.util.HashSet<>();
+            var lv = server.getLevel(dim);
+            // (a player's own chest has none, nor has a natural one once somebody has looked into it)
+            if (lv != null) for (BlockPos p : ask) if (lv.isLoaded(p) && lv.getBlockEntity(p) instanceof net.minecraft.world.RandomizableContainer c && c.getLootTable() != null) out.add(p);
+            return out;
+        });
+    }
+
+    /** The server's answer about natural chests is in (or was not needed, or did not come within 5 s). Once per tick. */
+    boolean knowsNatural() {
+        if (naturalQ == null) return true;
+        if (!naturalQ.isDone() && naturalT++ < 100) return false;
+        if (naturalQ.isDone() && !naturalQ.isCompletedExceptionally())
+            for (Box b : boxes) if (naturalQ.join().contains(b.pos)) b.given = b.natural = true;
+        naturalQ = null;
+        return true;
+    }
+
+    /** Every named container it found is one it knows as given: false when one was named after the survey (it has not been opened). */
+    public boolean knowsGiven() {
+        for (Box b : boxes) if (!b.given && named(b)) return false;
+        return true;
+    }
+
+    /** How many containers it found and leaves alone: the player's own that were not named. */
+    public int leftAlone() {
+        int n = 0;
+        for (Box b : boxes) if (!b.given) n++;
+        return n;
     }
 
     /** The last survey, if it was made near {@code p} with this radius less than 5 minutes (of game time) ago. */
@@ -130,7 +190,7 @@ public final class Storage {
         Storage s = last;
         if (s == null || !s.here() || !s.made.fresh()) return null;
         int unread = 0;
-        for (Box b : s.boxes) if (!b.read && b.skipped == null) unread++;   // (stopped half way: the rest was never looked into)
+        for (Box b : s.boxes) if ((b.given || named(b)) && !b.read && b.skipped == null) unread++;   // (stopped half way, or named since: never looked into)
         return mcb.gather.Survey.reusable(s.radius == radius, 0, s.center.distSqr(p), unread) ? s : null;   // (its age: in game time, above)
     }
 
@@ -147,13 +207,14 @@ public final class Storage {
 
     /** What keeps the run off the containers it could not reach: a zone round each with something built by it, and every one itself. */
     public mcb.gather.ChestGuard chestGuard() {
+        knowsNatural();   // (takes the answer in if it is there; never waited for here: in step mode the server may be waiting for us)
         List<int[]> zones = new ArrayList<>(), cells = new ArrayList<>();
         for (Box b : boxes) {
             if (b.read || b.reached || b.depot) continue;
             int[] c = {b.pos.getX(), b.pos.getY(), b.pos.getZ()};
             cells.add(c);
             if (b.other != null) cells.add(new int[] {b.other.getX(), b.other.getY(), b.other.getZ()});
-            if (b.built) zones.add(c);
+            if (b.built && !b.natural) zones.add(c);   // (villages, structures and natural chests may be used; only a player's own are left alone)
         }
         return new mcb.gather.ChestGuard(zones.toArray(int[][]::new), cells.toArray(int[][]::new));
     }
@@ -172,7 +233,7 @@ public final class Storage {
     /** The base: the containers looked into or stood at (and where the run started), plus {@code margin} around. */
     void setBase(int margin) {
         List<BaseArea.Container> found = new ArrayList<>();
-        for (Box b : boxes) found.add(new BaseArea.Container(new Cell(b.pos.getX(), b.pos.getY(), b.pos.getZ()), b.depot, b.read || b.reached));   // (stood at but not opened: still the base)
+        for (Box b : boxes) found.add(new BaseArea.Container(new Cell(b.pos.getX(), b.pos.getY(), b.pos.getZ()), b.depot || b.cache, (takeAll() || !b.natural) && (!b.given || b.read || b.reached)));   // (stood at but not opened: still the base)
         BaseArea.Region r = BaseArea.of(new Cell(center.getX(), center.getY(), center.getZ()), radius, margin, found);
         hasBase = r.hasBase();
         x0 = r.x0(); x1 = r.x1(); z0 = r.z0(); z1 = r.z1();
@@ -199,7 +260,7 @@ public final class Storage {
     Held held() {
         Map<String, Integer> supplyHas = new HashMap<>(), all = new HashMap<>();
         for (Box b : boxes) {
-            if (!b.usable()) continue;
+            if (!b.usable() || b.cache && cachesClosed) continue;
             for (var e : b.items.entrySet()) {
                 String id = GameFacts.id(e.getKey());
                 all.merge(id, e.getValue(), Integer::sum);
@@ -215,7 +276,7 @@ public final class Storage {
      */
     Map<Box, Map<Item, Integer>> allocate(Map<Item, Integer> want, BlockPos from, java.util.function.Predicate<Box> skip) {
         List<Box> order = new ArrayList<>();
-        for (Box b : boxes) if (b.usable() && !skip.test(b)) order.add(b);
+        for (Box b : boxes) if (b.usable() && !(b.cache && cachesClosed) && !skip.test(b)) order.add(b);
         order.sort(Comparator.<Box>comparingInt(b -> b.supply ? 1 : 0).thenComparingDouble(b -> b.pos.distSqr(from)));
         Map<Box, Map<Item, Integer>> out = new LinkedHashMap<>();
         for (var e : want.entrySet()) {
@@ -242,6 +303,13 @@ public final class Storage {
     public boolean has(Item it) {
         for (Box b : boxes) if (b.usable() && b.count(it) > 0) return true;
         return false;
+    }
+
+    /** How many of the item the run can take from containers. */
+    public int count(Item it) {
+        int n = 0;
+        for (Box b : boxes) if (b.usable()) n += b.count(it);
+        return n;
     }
 
     /** A registered supply container that neither the survey {@code st} (may be null) nor this client has looked into. */

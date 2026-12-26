@@ -25,16 +25,21 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
+import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.CraftingMenu;
+import net.minecraft.world.inventory.DispenserMenu;
 import net.minecraft.world.inventory.FurnaceMenu;
+import net.minecraft.world.inventory.HopperMenu;
 import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -71,6 +76,14 @@ public final class MenuRig {
         @Override public void swing(InteractionHand hand) { }
         @Override public void updateTutorialInventoryAction(ItemStack a, ItemStack b, net.minecraft.world.inventory.ClickAction c) { }
         @Override public boolean hasInfiniteMaterials() { return false; }
+        // (it stands there, well and fed)
+        @Override public Vec3 getDeltaMovement() { return Vec3.ZERO; }
+        @Override public boolean onGround() { return true; }
+        @Override public float getHealth() { return 20; }
+        @Override public boolean isDeadOrDying() { return false; }
+        @Override public boolean isShiftKeyDown() { return false; }
+        @Override public boolean isUsingItem() { return false; }
+        @Override public double blockInteractionRange() { return 4.5; }
     }
 
     static final class FakeMode extends MultiPlayerGameMode {
@@ -93,13 +106,31 @@ public final class MenuRig {
 
     static final class FakeLevel extends ClientLevel {
         ServerLevel real;
+        /** The chunks round the player: a server's level only answers its own thread, and a bot thinks on another. */
+        private java.util.Map<Long, LevelChunk> near;
         private FakeLevel() { super(null, null, null, null, 0, 0, null, false, 0L, 0); }
-        @Override public BlockState getBlockState(BlockPos p) { return real.getBlockState(p); }
-        @Override public FluidState getFluidState(BlockPos p) { return real.getFluidState(p); }
+        private void hold(BlockPos feet) {
+            near = new java.util.HashMap<>();
+            for (int x = -1; x <= 1; x++) for (int z = -1; z <= 1; z++) near.put(ChunkPos.pack((feet.getX() >> 4) + x, (feet.getZ() >> 4) + z), real.getChunk((feet.getX() >> 4) + x, (feet.getZ() >> 4) + z));
+            chunks = TestClient.blank(NearChunks.class);
+            chunks.near = near;
+        }
+        private NearChunks chunks;
+        private LevelChunk chunk(BlockPos p) { return near.get(ChunkPos.pack(p.getX() >> 4, p.getZ() >> 4)); }
+        @Override public net.minecraft.client.multiplayer.ClientChunkCache getChunkSource() { return chunks; }
+        @Override public BlockState getBlockState(BlockPos p) { return chunk(p) != null ? chunk(p).getBlockState(p) : real.getBlockState(p); }
+        @Override public FluidState getFluidState(BlockPos p) { return getBlockState(p).getFluidState(); }
+        @Override public <T extends net.minecraft.world.entity.Entity> List<T> getEntitiesOfClass(Class<T> c, AABB in, java.util.function.Predicate<? super T> which) { return real.getEntitiesOfClass(c, in, which); }
         @Override public BlockEntity getBlockEntity(BlockPos p) { return real.getBlockEntity(p); }
         @Override public int getMinY() { return real.getMinY(); }
         @Override public int getHeight() { return real.getHeight(); }
         @Override public boolean isClientSide() { return true; }
+    }
+
+    static final class NearChunks extends net.minecraft.client.multiplayer.ClientChunkCache {
+        private java.util.Map<Long, LevelChunk> near;
+        private NearChunks() { super(null, 0); }
+        @Override public LevelChunk getChunk(int x, int z, net.minecraft.world.level.chunk.status.ChunkStatus s, boolean load) { return near.get(ChunkPos.pack(x, z)); }
     }
 
     public MenuRig() {
@@ -122,6 +153,7 @@ public final class MenuRig {
         ClientLevel l0 = mc.level;
         FakeLevel lv = TestClient.blank(FakeLevel.class);
         lv.real = level;
+        lv.hold(feet);
         for (String f : new String[] {"connection", "registryAccess"}) TestClient.set(lv, f, get(l0, f));
         Object net = get(l0, "connection");
         TestClient.set(net, "recipes", new ClientRecipeContainer(srv.getRecipeManager().getSynchronizedItemProperties(), srv.getRecipeManager().getSynchronizedStonecutterRecipes()));
@@ -141,6 +173,7 @@ public final class MenuRig {
         TestClient.set(client, "blockPosition", feet);
         TestClient.set(client, "bb", new AABB(at.x - 0.3, at.y, at.z - 0.3, at.x + 0.3, at.y + 1.8, at.z + 0.3));
         TestClient.set(client, "eyeHeight", 1.62f);
+        TestClient.set(client, "foodData", new net.minecraft.world.food.FoodData());
         TestClient.set(mc, "player", client);
         FakeMode gm = TestClient.blank(FakeMode.class);
         gm.rig = this;
@@ -188,7 +221,10 @@ public final class MenuRig {
         AbstractContainerMenu sm = server.containerMenu;
         if (sm.containerId != client.containerMenu.containerId) {
             client.containerMenu = sm instanceof FurnaceMenu ? new FurnaceMenu(sm.containerId, client.getInventory())
-                : sm instanceof CraftingMenu ? new CraftingMenu(sm.containerId, client.getInventory()) : client.inventoryMenu;
+                : sm instanceof CraftingMenu ? new CraftingMenu(sm.containerId, client.getInventory())
+                : sm instanceof DispenserMenu ? new DispenserMenu(sm.containerId, client.getInventory())
+                : sm instanceof HopperMenu ? new HopperMenu(sm.containerId, client.getInventory())
+                : sm instanceof ChestMenu ? ChestMenu.threeRows(sm.containerId, client.getInventory()) : client.inventoryMenu;
         }
         fill(server.inventoryMenu, client.inventoryMenu);
         if (sm != server.inventoryMenu) fill(sm, client.containerMenu);

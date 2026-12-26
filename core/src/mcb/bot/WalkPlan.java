@@ -582,7 +582,11 @@ public final class WalkPlan {
     private Grid window(int sx, int sy, int sz, int gx, int gy, int gz) {
         if (roundStart) { gx = sx; gz = sz; }
         int cx = sx + clamp(gx - sx, -HALF / 2, HALF / 2), cz = sz + clamp(gz - sz, -HALF / 2, HALF / 2);
-        int x0 = cx - HALF, z0 = cz - HALF, y0 = sy - down(), n = 2 * HALF, ny = down() + up();
+        int x0 = cx - HALF, z0 = cz - HALF, n = 2 * HALF, ny = down() + up();
+        // a goal near by but below the window (from a tree top to the ground 29 down: every plan NO LEG): the window slides down to it, as
+        // far as keeps the start and its head room inside. Not for the own miner's questions: one window for all of them
+        boolean slide = !roundStart && gy < sy - DOWN + 4 && Math.max(Math.abs(gx - sx), Math.abs(gz - sz)) <= HALF - 8;
+        int y0 = slide ? Math.min(sy - down(), Math.max(gy - 4, sy - (ny - 6))) : sy - down();
         if (cGrid != null && Math.abs(cGrid.x0 - x0) <= 4 && Math.abs(cGrid.y0 - y0) <= 2 && Math.abs(cGrid.z0 - z0) <= 4 && cGrid.swimOn == swim && now - cAt <= cacheTicks && cGrid.in(sx, sy, sz)) { windowsReused++; return cGrid; }
         windowsRead++;
         // the box the grid wants to hold: the start cell

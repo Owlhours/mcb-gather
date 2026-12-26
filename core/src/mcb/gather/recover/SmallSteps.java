@@ -41,8 +41,11 @@ public final class SmallSteps {
     private static int amount(Step s) {
         return switch (s) {
             case Step.Gather g -> g.count();
+            case Step.Hunt h -> h.count();
+            case Step.Strip sp -> sp.count();
             case Step.Craft c -> c.times();
             case Step.Smelt m -> m.times();
+            case Step.Harden h -> h.times();
             case Step.Take t -> t.count();
             case Step.Fill f -> f.count();
             case Step.Obsidian o -> o.count();

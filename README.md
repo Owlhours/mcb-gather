@@ -24,9 +24,9 @@ a walker and a miner of its own are being developed.
 | | |
 |---|---|
 | **Works in tests** | Small builds of 4 to 238 blocks, from an empty inventory: 139 of 148 runs finished correctly |
-| **Can get** | Wood, dirt, sand, gravel, clay, stone and its variants, coal, iron, copper, and what can be crafted or smelted from them |
-| **Being worked on** | Bigger builds (the first target is 5,000 blocks within 24 hours), wool, grass blocks, concrete, obsidian and a Nether portal, farms, monsters |
-| **Not yet** | Most materials from mobs, the Nether or the End; multiplayer servers |
+| **Can get** | Wood, dirt, sand, gravel, clay, stone and its variants, coal, iron, copper, and what can be crafted or smelted from them; newer and less tried: white wool from sheep, concrete, cobwebs, hay, obsidian and trips to the Nether |
+| **Being worked on** | Bigger builds (the first target is 5,000 blocks within 24 hours), grass blocks, farms, monsters |
+| **Not yet** | Most materials from mobs or the End, and most from the Nether; multiplayer servers |
 
 About those numbers: the runs were made in real Minecraft, in singleplayer on peaceful, on ten small test builds in
 worlds that were also used during development. Expect it to do worse in worlds it has never seen; that test comes next.

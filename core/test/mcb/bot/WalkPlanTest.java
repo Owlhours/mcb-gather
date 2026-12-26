@@ -430,4 +430,31 @@ class WalkPlanTest {
         assertEquals(400, Nav.C_MINE);
         assertEquals(Nav.C_MINE, new Nav(new Grid(0, 0, 0, 1, 1, 1, new char[1], -4, -4, -4, 8, 8, 9, 1, false), new it.unimi.dsi.fastutil.ints.IntOpenHashSet()).mineCost);
     }
+
+    /** a goal 29 blocks below a tree-top start (the window reaches 24 down): the legs go down the vine column and arrive (seen: 40 NO LEG). */
+    @Test void climbsDownToAGoalBelowTheWindow() {
+        // a trunk 2 x 2 at x = 0..1, z = 0..1 up to y = 29, a ladder down its north side (z = -1), the goal on the ground 12 off
+        WalkPlan p = world((x, y, z, base) -> {
+            if (y >= 1 && y <= 29 && x >= 0 && x <= 1 && z >= 0 && z <= 1) return SimplePalette.STONE;
+            if (y >= 1 && y <= 29 && x == 0 && z == -1) return SimplePalette.LADDER_NORTH;
+            return base;
+        });
+        int x = 0, y = 30, z = 0, legs = 0;
+        boolean arrived = false;
+        while (legs++ < 10 && !arrived) {
+            WalkPlan.Leg l = p.plan(x, y, z, 12, 1, 5, 1);
+            assertNotNull(l, "leg " + legs + " from " + x + "," + y + "," + z);
+            x = l.endX(); y = l.endY(); z = l.endZ(); arrived = l.arrives;
+        }
+        assertTrue(arrived, "arrived, at " + x + "," + y + "," + z);
+    }
+
+    /** the own miner asks for many goals from one window (roundStart): a low goal among them does not move it. */
+    @Test void aLowGoalDoesNotMoveTheMinersWindow() {
+        WalkPlan p = world((x, y, z, base) -> base);
+        p.roundStart = true;
+        p.plan(0, 1, 0, 3, 1, 0, 1);
+        p.plan(0, 1, 0, 3, -28, 0, 1);
+        assertEquals(1, p.windowsRead);
+    }
 }

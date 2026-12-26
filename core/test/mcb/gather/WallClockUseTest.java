@@ -81,6 +81,8 @@ class WallClockUseTest {
 
     @Test void theGameClockTicksFirst() throws Exception {
         assertTrue(body("Driver.java", "preTick").startsWith("{ GameTime.tick(mc); "));
+        // the clicks of a gathering run's care survive the tick of a paused build
+        has(body("Driver.java", "preTick"), "if (Hooks.hands() == null) { clicks = null; attackHeld = false; }");
     }
 
     @Test void theGameClockCountsTicksInStepModeInSingleplayer() throws Exception {
@@ -91,7 +93,7 @@ class WallClockUseTest {
     }
 
     @Test void theDriverPacesItsBreaks() throws Exception {
-        has(body("Driver.java", "keybinds"), "if (!PACE.mayStart()) j.client.breakHolds++; else if (hitMatches(mc, f)) instant = acc.mcbc$startAttack();");
+        has(body("Driver.java", "keybinds"), "if (!PACE.mayStart()) body.breakHolds++; else if (hitMatches(mc, f)) instant = acc.mcbc$startAttack();");
         has(body("Driver.java", "breakStarted"), "PACE.started(dmg <= 0 ? Long.MAX_VALUE / 4 : (long) (Math.ceil(1.0 / dmg) * 50));");
         has(body("Driver.java", "holdBreak"), "if (next >= 1.0f && !PACE.mayFinish()) { j.client.breakHolds++; return true; } return false; }");
         has(body("Driver.java", "holdBreak"), "if (!PACE.mayStart()) { j.client.breakHolds++; return true; } return false; }");

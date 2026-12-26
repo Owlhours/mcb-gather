@@ -10,8 +10,8 @@ import java.util.Set;
 
 /**
  * Works out how to get a bill of materials from what is carried: which items to gather, craft and smelt, in which
- * order, with which tools and stations. Plain Java, no game: the adapter gives it the game's recipes, the natural
- * sources ({@link Sources}) and the furnace fuels.
+ * order, with which tools and stations. Plain Java, no game: the adapter gives it the game's recipes, the natural and
+ * mob sources ({@link Sources}) and the furnace fuels.
  *
  * <p>The method, in short (ideas from the survey of other gatherers, written fresh here):
  * <ul>
@@ -33,6 +33,9 @@ import java.util.Set;
  *   <li>Obsidian is made: a bucket of water on a lava pool, mined with a diamond pickaxe ({@link Step.Fill},
  *       {@link Step.Obsidian}). A goal with obsidian to get is put in the order that makes the fewest trips, see
  *       {@link #plan}.</li>
+ *   <li>A tool the drop does not need is made only when break speeds are given ({@link #digSpeeds}) and the ticks it
+ *       saves on the whole plan are clearly more than the ticks it costs: a stone pickaxe before 900 cobblestone. With
+ *       {@link #spareTools} the materials for the tools a dig wears out are got before it.</li>
  *   <li>The executor does only the first step and plans again from what it then carries, so lost or extra items, a
  *       broken tool or a station left behind are noticed every round.</li>
  * </ul>
@@ -69,14 +72,34 @@ public final class Planner {
     private Set<String> seen;
 
     /**
-     * The most furnaces one smelt is shared over: 1 as long as the executor fills a single one. With more, a big smelt gets more furnaces made (one
-     * for every {@link #PER_FURNACE} items), and a step is as much as they hold ({@link Step.Smelt#loads}).
+     * How long blocks take to break, by tool; null (the default) = not known: a tool is made only where the drop needs one.
+     * When known, a faster tool is made before a dig that it pays for (see {@link #plan}).
+     */
+    public DigSpeeds digSpeeds;
+    /**
+     * With {@link #digSpeeds}: the plan's digging is counted against what its tools still break, and what the tools it wears out on top are made of
+     * (sticks, planks for a table, for an axe its cobblestone) is got before the dig, not when the last one breaks far from the trees.
+     */
+    public boolean spareTools;
+    /** Per plan: how many blocks the carried tools still break, tool -> all of that kind together; a kind left out counts as new. */
+    public Map<String, Integer> usesLeft = Map.of();
+
+    /**
+     * The most furnaces one smelt is shared over: 1 as long as the executor fills a single one. With more, a big smelt gets more furnaces made (as many
+     * as save more time than they cost, {@link #worth}), and a step is as much as they hold ({@link Step.Smelt#loads}).
      */
     public int maxFurnaces = 1;
     /** How many furnaces stand near the player now, for the next plan; only looked at with {@link #maxFurnaces} over 1. */
     public int furnacesNear;
-    /** One more furnace (8 cobblestone and a craft) for this many items: 8 minutes in one furnace. */
-    static final int PER_FURNACE = 48;
+    /** What one more furnace costs in time (8 cobblestone, a craft, putting it down, filling and emptying it): about half a minute. */
+    static final int FURNACE_COST = 600;
+
+    /** The furnaces worth using for {@code n} items: the k-th saves {@code n * 200 / (k * (k - 1))} ticks, so long as that is more than it costs. */
+    static int worth(int n, int most) {
+        int k = 1;
+        while (k < most && (long) n * 200 >= (long) FURNACE_COST * k * (k + 1)) k++;
+        return k;
+    }
 
     /**
      * @param recipes   the game's recipes (crafting and furnace)
@@ -105,6 +128,23 @@ public final class Planner {
 
     public Map<String, Source> sources() { return sources; }
 
+    /** Items whose mob source a run gave up on, and why ({@link #without}). */
+    private final Map<String, String> gaveUp = new HashMap<>();
+
+    /** This planner without the source of {@code item}: the run looked and found none. The rest is planned as before. */
+    public Planner without(String item, String why) {
+        List<Recipe> all = new ArrayList<>();
+        byOutput.values().forEach(all::addAll);
+        Map<String, Source> rest = new LinkedHashMap<>(sources);
+        rest.remove(item);
+        all.remove(FILL);   // (the constructor adds it)
+        all.removeIf(r -> r.output().equals(item));   // (no sheep: white wool would be made from string, 40 cobwebs for ten, and the search goes on in the mineshafts)
+        Planner p = new Planner(all, rest, nether, fuelTicks);
+        p.gaveUp.putAll(gaveUp);
+        p.gaveUp.put(item, why);
+        return p;
+    }
+
     /** What can be made from {@link Sources#FUEL_RAWS}: the only things burnt. */
     private Set<String> burnable;
 
@@ -117,12 +157,41 @@ public final class Planner {
                 for (var e : byOutput.entrySet()) {
                     if (burnable.contains(e.getKey())) continue;
                     for (Recipe r : e.getValue()) {
+                        // (a stripped log is for the build: it does not become fuel because it can now be had)
+                        if (r.station() == Recipe.Station.STRIP) continue;
                         if (r.slots().stream().allMatch(slot -> slot.stream().anyMatch(burnable::contains))) { burnable.add(e.getKey()); more = true; break; }
                     }
                 }
             }
         }
         return burnable.contains(item);
+    }
+
+    /** A recipe's slots, equal ones together: how many of each (looked up here, as {@link Draft#madeFromHand} asks thousands of times a plan). */
+    private Map<List<String>, Integer> slots(Recipe r) {
+        return slots.computeIfAbsent(r, k -> {
+            Map<List<String>, Integer> m = new LinkedHashMap<>();
+            for (List<String> s : r.slots()) m.merge(s, 1, Integer::sum);
+            return m;
+        });
+    }
+
+    private final Map<Recipe, Map<List<String>, Integer>> slots = new java.util.IdentityHashMap<>();
+
+    /** What is burnt at all, in the fuels' order (not worked out again for every furnace load), and those of them sawn from one item by hand (planks). */
+    private List<Map.Entry<String, Integer>> fuels, sawn;
+
+    private List<Map.Entry<String, Integer>> fuels() {
+        if (fuels == null) {
+            fuels = new ArrayList<>();
+            sawn = new ArrayList<>();
+            for (var e : fuelTicks.entrySet()) {
+                if (kept.contains(e.getKey()) || e.getValue() < 100 || !burns(e.getKey())) continue;
+                fuels.add(e);
+                if (byOutput.getOrDefault(e.getKey(), List.of()).stream().anyMatch(r -> r.station() == Recipe.Station.HAND && r.slots().size() == 1)) sawn.add(e);
+            }
+        }
+        return fuels;
     }
 
     // ---------------------------------------------------------------------------------------------------------- costs
@@ -139,6 +208,7 @@ public final class Planner {
 
     private void computeCosts() {
         costs = new HashMap<>();
+        chains.clear();
         fuelPerTick = INF;
         for (int round = 0; round < 64; round++) {
             boolean changed = false;
@@ -158,8 +228,7 @@ public final class Planner {
                 }
             }
             double f = INF;
-            for (var e : fuelTicks.entrySet()) {
-                if (kept.contains(e.getKey()) || e.getValue() < 100 || !burns(e.getKey())) continue;
+            for (var e : fuels()) {
                 f = Math.min(f, costs.getOrDefault(e.getKey(), INF) / e.getValue());
             }
             if (f < fuelPerTick - 1e-12) { fuelPerTick = f; changed = true; }
@@ -178,13 +247,19 @@ public final class Planner {
     /** What of a trip's kit is carried or stored already, enough of it. */
     private final Set<String> carriedForTrip = new HashSet<>();
 
-    private double gatherCost(Source src) {
+    /** The effort for one item, four times as much when none of its blocks is seen near. */
+    private double reach(Source src) {
         double c = src.cost();
-        if (seen != null) {
+        if (seen != null && src.entity() == null) {   // (seen is blocks: it says nothing about mobs)
             boolean near = false;
             for (String b : src.blocks()) if (seen.contains(b)) { near = true; break; }
             if (!near) c *= 4;
         }
+        return c;
+    }
+
+    private double gatherCost(Source src) {
+        double c = reach(src);
         if (!src.tools().isEmpty()) {
             double tool = INF;
             for (String t : src.tools()) if (!madeFrom(t, src.item())) tool = Math.min(tool, costs.getOrDefault(t, INF));
@@ -214,9 +289,17 @@ public final class Planner {
             if (s == INF) return INF;
             sum += s;
         }
+        if (r.station() == Recipe.Station.STRIP) {
+            double axe = optionCost(Stripping.AXES);
+            return axe == INF ? INF : sum + Stripping.COST + axe * 0.05;   // (the axe is made once and used for many)
+        }
         if (r.station() == Recipe.Station.FURNACE) {
             if (fuelPerTick == INF) return INF;
             return sum + 2 + fuelPerTick * r.ticks();
+        }
+        if (r.station() == Recipe.Station.WATER) {
+            double pick = optionCost(Concrete.PICKAXES);
+            return pick == INF ? INF : sum + 2 + pick * 0.05;
         }
         return (sum + 0.5) / r.count();
     }
@@ -239,7 +322,15 @@ public final class Planner {
     record AnyKind(Set<String> raws, Set<String> chain) { }
 
     /** The {@link Chain} of {@code item}, or null (a recipe of several ingredients, a furnace, or no way). */
-    Chain chain(String item) { return chain(item, 0); }
+    Chain chain(String item) {
+        if (chains.containsKey(item)) return chains.get(item);
+        Chain c = chain(item, 0);
+        chains.put(item, c);
+        return c;
+    }
+
+    /** The chains worked out so far at the present costs. */
+    private final Map<String, Chain> chains = new HashMap<>();
 
     private Chain chain(String item, int depth) {
         double c = cost(item);
@@ -329,6 +420,8 @@ public final class Planner {
         final Set<String> makingTools = new HashSet<>();
         /** Gathers join an earlier one of the same item only from this step on. */
         int joinFrom;
+        /** Item -> the steps before this one are not its big dig: they came before the faster tool made for it. */
+        final Map<String, Integer> digFrom = new HashMap<>();
 
         Draft(Map<String, Integer> have, Map<String, Integer> stored) { inv = new HashMap<>(have); store = new HashMap<>(stored); }
 
@@ -353,6 +446,30 @@ public final class Planner {
             return t;
         }
 
+        /** The goal items still waiting for their turn ({@link #waits}) and their raw items: used up only where nothing else is there. */
+        final Set<String> goals = new HashSet<>();
+
+        void waiting(Set<String> items) {
+            goals.clear();
+            for (String i : items) if (waits(i)) { goals.add(i); if (chain(i) != null) goals.add(chain(i).raw()); }
+        }
+
+        boolean goals(String item) { return !goals.isEmpty() && (goals.contains(item) || chain(item) != null && goals.contains(chain(item).raw())); }
+
+        /** {@code options} with those a waiting goal item is not made of first. */
+        List<String> spareFirst(List<String> options) {
+            if (goals.isEmpty() || options.size() < 2) return options;
+            List<String> out = new ArrayList<>(options);
+            out.sort((a, b) -> Boolean.compare(goals(a), goals(b)));
+            return out;
+        }
+
+        /** Sets up to n of {@code item} aside for the goal, carried or stored; returns how many are still to be got. */
+        int setAside(String item, int n) {
+            n -= take(item, n);
+            return n - take(item, fromStore(item, n));
+        }
+
         int has(String item) { return inv.getOrDefault(item, 0); }
 
         void add(String item, int n) { inv.merge(item, n, Integer::sum); }
@@ -373,13 +490,14 @@ public final class Planner {
         void need(List<String> options, int n, int depth, Map<String, Integer> used) {
             // where something that can be got will do as well, what a goal item needs and can't be got again is left alone
             boolean open = (sparing || !reserved.isEmpty()) && optionCost(options) < INF;
-            for (String o : options) {
+            List<String> spare = spareFirst(options);
+            for (String o : spare) {
                 int t = use(o, open ? Math.min(n, free(o)) : n, used);
                 if (!open) reserved.computeIfPresent(o, (k, r) -> r > t ? r - t : null);
                 n -= t;
                 if (n == 0) return;
             }
-            for (String o : options) {
+            for (String o : spare) {
                 int t = use(o, fromStore(o, open ? Math.min(n, free(o)) : n), used);
                 if (!open) reserved.computeIfPresent(o, (k, r) -> r > t ? r - t : null);
                 n -= t;
@@ -387,12 +505,12 @@ public final class Planner {
             }
             String best = null;
             double bc = INF;
-            for (String o : options) if ((!open || cost(o) < INF) && madeFromHand(o, n) != null) { obtain(o, n, depth); use(o, n, used); return; }
+            for (String o : spare) if ((!open || cost(o) < INF) && madeFromHand(o, n) != null) { obtain(o, n, depth); use(o, n, used); return; }
             // no one kind makes them all, but together they do: an oak and a birch log are the 8 planks of a chest
             if (options.size() > 1) {
                 Map<String, Integer> each = new LinkedHashMap<>();
                 int left = n;
-                for (String o : options) {
+                for (String o : spare) {
                     if (left == 0) break;
                     if (open && cost(o) == INF) continue;
                     int k = 0;
@@ -404,7 +522,7 @@ public final class Planner {
                 if (n == 0) return;
             }
             // the raw items of one kind are there for all of it (logs for planks for slabs): that kind, though another costs less to get
-            if (options.size() > 1) for (String o : options) {
+            if (options.size() > 1) for (String o : spare) {
                 Chain ch = cost(o) == INF ? null : chain(o);
                 if (ch != null && ch.per() < 1 && free(ch.raw()) >= rawFor(o, n)) { best = o; break; }
             }
@@ -479,6 +597,14 @@ public final class Planner {
                 add(item, n);
                 return;
             }
+            if (best.station() == Recipe.Station.STRIP) {
+                // the logs first (they are set aside: the axe's planks are made of others), then the axe
+                need(best.slots().get(0), n, depth + 1, new LinkedHashMap<>());
+                hold(Stripping.AXES, item, 2 * n, depth + 1);   // (a strip and a break each wear it)
+                steps.add(new Step.Strip(best, n));
+                add(item, n);
+                return;
+            }
             if (best.station() == Recipe.Station.FURNACE) {
                 station(Recipe.Station.FURNACE, depth + 1);
                 int k = furnaces(n, depth);
@@ -493,7 +619,16 @@ public final class Planner {
                 add(item, n);
                 return;
             }
+            if (best.station() == Recipe.Station.WATER) {
+                hold(Concrete.PICKAXES, item, n, depth + 1);
+                Map<String, Integer> used = new LinkedHashMap<>();
+                need(best.slots().get(0), n, depth + 1, used);
+                steps.add(new Step.Harden(best, n, used));
+                add(item, n);
+                return;
+            }
             if (best.station() == Recipe.Station.TABLE) station(Recipe.Station.TABLE, depth + 1);
+            if (best.station() == Recipe.Station.CARVE) hold(Sources.SHEARS, item, n, depth + 1, 1);   // (first: the pumpkins are cut where they are gathered)
             int times = (n + best.count() - 1) / best.count();
             // identical slots together (a pickaxe's three planks are one need of 3)
             Map<List<String>, Integer> slots = new LinkedHashMap<>();
@@ -509,7 +644,8 @@ public final class Planner {
         /** How many furnaces {@code n} items are smelted in: those there and carried, and more made for a big smelt. The first is there. */
         private int furnaces(int n, int depth) {
             if (maxFurnaces <= 1 || sparing) return 1;
-            int more = Math.min(maxFurnaces, Math.max((n + PER_FURNACE - 1) / PER_FURNACE, Math.min(furnaces + has(FURNACE), (n + 7) / 8))) - furnaces;
+            // never more than get 8 items each (heaped): another would be made and not filled
+            int more = Math.min(Math.min(maxFurnaces, (n + 7) / 8), Math.max(worth(n, maxFurnaces), furnaces + has(FURNACE))) - furnaces;
             if (more > 0) {
                 if (has(FURNACE) < more) fromStore(FURNACE, more - has(FURNACE));
                 if (has(FURNACE) < more && cost(FURNACE) < INF && !making.contains(FURNACE)) obtain(FURNACE, more - has(FURNACE), depth + 1);
@@ -524,19 +660,26 @@ public final class Planner {
             in = heaped(n, in);
             String fuel = null;
             double fc = INF;
-            for (var e : fuelTicks.entrySet()) {
+            for (var e : fuels()) {
                 String f = e.getKey();
-                if (kept.contains(f) || !burns(f) || e.getValue() < 100) continue;
                 List<Step.Smelt.Load> loads = Step.Smelt.share(n, best.ticks(), e.getValue(), in);
                 if (fits(loads) && free(f) >= fuel(loads)) {   // (its slot takes 64 too: 64 to smelt on sticks would stop half way)
-                    double c = cost(f) / e.getValue() - 1e6;   // carried wins
+                    double c = cost(f) / e.getValue() - (goals(f) ? 1e5 : 1e6);   // carried wins, first what the goal does not wait for
                     if (c < fc) { fc = c; fuel = f; }
                 }
             }
+            // a waiting goal item's logs: the planks of other logs instead, where these do
+            if (fuel != null && goals(fuel)) for (var e : sawn) {
+                String f = e.getKey();
+                List<Step.Smelt.Load> loads = Step.Smelt.share(n, best.ticks(), e.getValue(), in);
+                int units = fuel(loads);
+                if (goals(f) || !fits(loads)) continue;
+                Recipe r = madeFromHand(f, units - Math.min(units, free(f)));
+                if (r != null && r.station() == Recipe.Station.HAND && r.slots().size() == 1 && r.count() > 1) { fuel = f; break; }
+            }
             // logs burn no longer than one of the four planks they make: sawn up first
-            if (fuel != null) for (var e : fuelTicks.entrySet()) {
+            if (fuel != null) for (var e : sawn) {
                 String f = e.getKey(), log = fuel;
-                if (kept.contains(f) || !burns(f) || e.getValue() < 100) continue;
                 List<Step.Smelt.Load> loads = Step.Smelt.share(n, best.ticks(), e.getValue(), in);
                 int units = fuel(loads);
                 if (!fits(loads)) continue;
@@ -554,9 +697,9 @@ public final class Planner {
             }
             List<String> fuels = null;
             if (fuel == null) {
-                for (var e : fuelTicks.entrySet()) {
+                for (var e : fuels()) {
                     String f = e.getKey();
-                    if (kept.contains(f) || !burns(f) || e.getValue() < 100 || !fits(Step.Smelt.share(n, best.ticks(), e.getValue(), in))) continue;
+                    if (!fits(Step.Smelt.share(n, best.ticks(), e.getValue(), in))) continue;
                     double c = cost(f) / e.getValue();
                     if (c < fc) { fc = c; fuel = f; }
                 }
@@ -565,9 +708,9 @@ public final class Planner {
                     // to be got: the fuels that burn as long and come the same way are choices too (any planks)
                     fuels = new ArrayList<>();
                     fuels.add(fuel);
-                    for (var e : fuelTicks.entrySet()) {
+                    for (var e : fuels()) {
                         String f = e.getKey();
-                        if (f.equals(fuel) || kept.contains(f) || !burns(f) || !e.getValue().equals(fuelTicks.get(fuel))) continue;
+                        if (f.equals(fuel) || !e.getValue().equals(fuelTicks.get(fuel))) continue;
                         Chain ch = chain(f);
                         if (ch != null && Math.abs(ch.per() - fch.per()) < 1e-9) fuels.add(f);
                     }
@@ -586,6 +729,7 @@ public final class Planner {
                     int k = 0;   // and what can be made of what is there: 10 birch logs are 40 birch planks
                     for (int hi = units - there; k < hi; ) { int mid = (k + hi + 1) / 2; if (madeFromHand(f, mid) != null) k = mid; else hi = mid - 1; }
                     there += k;
+                    if (there == units && !goals(f)) there++;
                     if (there > most) { most = there; fuel = f; }
                 }
                 AnyKind k = anyKind(fuels, fuel);
@@ -634,15 +778,14 @@ public final class Planner {
             for (Recipe r : byOutput.getOrDefault(item, List.of())) {
                 if (r.station() == Recipe.Station.FURNACE) continue;
                 int times = (n + r.count() - 1) / r.count();
-                Map<List<String>, Integer> slots = new LinkedHashMap<>();
-                for (List<String> sl : r.slots()) slots.merge(sl, times, Integer::sum);
                 boolean ok = true;
                 Map<String, Integer> used = new HashMap<>();
-                for (var e : slots.entrySet()) {
-                    int left = e.getValue();
+                for (var e : slots(r).entrySet()) {
+                    int left = times * e.getValue();
                     for (String o : e.getKey()) {
                         int avail = (open ? free(o) : has(o) + stored(o)) - used.getOrDefault(o, 0);
-                        int t = Math.min(Math.max(0, avail), left);
+                        int t = Math.min(avail, left);
+                        if (t <= 0) continue;
                         used.merge(o, t, Integer::sum);
                         left -= t;
                     }
@@ -765,6 +908,9 @@ public final class Planner {
                 int c = has(t) + aside.getOrDefault(t, 0);
                 if (c >= want || c > 0 && !t.startsWith("wooden_")) return;
             }
+            // (a silk touch tool will do where the block drops the same with it: obsidian; not for cobblestone)
+            Source from = sources.get(forItem);
+            if (from != null && Sources.sameWithSilk(from)) for (String t : tools) if (has(Sources.SILK + t) > 0) return;
             for (String t : tools) if (stored(t) > 0) { fromStore(t, made); return; }
             String best = null;
             double bc = INF;
@@ -786,7 +932,7 @@ public final class Planner {
         /** What obsidian needs of iron, first of all: the bucket, and the pickaxe for the diamonds if its 3 are still to be got. */
         void ironForObsidian() {
             if (has(WATER_BUCKET) + aside.getOrDefault(WATER_BUCKET, 0) + stored(WATER_BUCKET) + has(BUCKET) + stored(BUCKET) == 0) obtain(BUCKET, 1, 1);
-            for (String t : sources.get(OBSIDIAN).tools()) if (has(t) + aside.getOrDefault(t, 0) + stored(t) > 0) return;
+            for (String t : sources.get(OBSIDIAN).tools()) if (has(t) + aside.getOrDefault(t, 0) + stored(t) + has(Sources.SILK + t) > 0) return;
             Source dia = sources.get(DIAMOND);
             if (dia != null && has(DIAMOND) + stored(DIAMOND) < 3 && !dia.tools().isEmpty()) hold(dia.tools(), DIAMOND, 3, 1);
         }
@@ -848,6 +994,10 @@ public final class Planner {
         }
 
         void gather(Source src, int n) {
+            if (src.entity() != null) {
+                hunt(src, n);
+                return;
+            }
             List<String> any = List.of(src.item());
             Source from = src;
             if (anyKind != null && anyKind.raws().contains(src.item())) {
@@ -859,7 +1009,7 @@ public final class Planner {
                 any = List.copyOf(k);
                 from = merged(any);
             }
-            for (int i = joinFrom; i < steps.size(); i++) {
+            for (int i = Math.max(joinFrom, digFrom.getOrDefault(src.item(), 0)); i < steps.size(); i++) {
                 // the same item gathered once for everything (its tool is had by then: it came before the first)
                 if (steps.get(i) instanceof Step.Gather g && (g.item().equals(src.item()) && g.anyOf().equals(any)
                     || kit && Set.copyOf(g.anyOf()).equals(Set.copyOf(any)))) {
@@ -868,6 +1018,37 @@ public final class Planner {
                 }
             }
             steps.add(new Step.Gather(src.item(), n, from, any));
+        }
+
+        /** Gets the {@code tools} before anything else; what they are for is then dug in steps of its own, after them. */
+        void toolsFirst(List<Tool> tools, Map<List<String>, Integer> spares) {
+            // what is dug for them comes in one go: 3 cobblestone, a pickaxe made down there, and off again for the shovel's 1 is a way for each
+            Map<List<String>, Integer> raw = new LinkedHashMap<>();
+            for (Tool t : tools) {
+                Recipe r = madeFromHand(t.item(), t.count()) == null && stored(t.item()) < t.count() ? rawRecipe(t.item()) : null;
+                if (r != null) slots(r).forEach((o, n) -> { if (dug(o)) raw.merge(o, n * t.count(), Integer::sum); });
+            }
+            spares.forEach((o, n) -> { if (dug(o)) raw.merge(o, n, Integer::sum); });
+            raw.forEach((o, n) -> {
+                Map<String, Integer> got = new LinkedHashMap<>();
+                need(o, n, 0, got);
+                got.forEach(this::add);
+            });
+            for (Tool t : tools) {
+                obtain(t.item(), t.count(), 0);
+                for (Source s : sources.values()) if (digSpeeds.ticks(s, t.item()) < digSpeeds.ticks(s, DigSpeeds.HAND)) digFrom.put(s.item(), steps.size());
+            }
+        }
+
+        /** As {@link #gather}, from a mob: one step per item for everything. */
+        void hunt(Source src, int n) {
+            for (int i = 0; i < steps.size(); i++) {
+                if (steps.get(i) instanceof Step.Hunt h && h.item().equals(src.item())) {
+                    steps.set(i, new Step.Hunt(h.item(), h.count() + n, h.entity(), h.tool()));
+                    return;
+                }
+            }
+            steps.add(new Step.Hunt(src.item(), n, src.entity(), src.tools().get(0)));
         }
 
         /** While a need's options are interchangeable down to raw items (any planks: any log), the raw items that will do. */
@@ -896,8 +1077,333 @@ public final class Planner {
      * goal's 192 were full.
      */
     public Plan plan(Map<String, Integer> goal, Map<String, Integer> have, Map<String, Integer> stored, Set<String> stationsNear, Set<String> seenBlocks) {
+        seen = seenBlocks;
+        portalNear = stationsNear.contains(PORTAL);
+        carriedForTrip.clear();
+        for (var e : Map.of(OBSIDIAN, PORTAL_OBSIDIAN, IGNITER, 1, COBBLESTONE, portalNear ? TRIP_COBBLESTONE : PORTAL_COBBLESTONE).entrySet())
+            if (have.getOrDefault(e.getKey(), 0) + stored.getOrDefault(e.getKey(), 0) >= e.getValue()) carriedForTrip.add(e.getKey());
+        computeCosts();
+        // (a portal's kit and trips to the Nether have an order of their own, and the goal's tools do for the work)
+        faster = digSpeeds != null && nether.isEmpty() && !(goal.containsKey(OBSIDIAN) && cost(OBSIDIAN) < INF);
+        Plan plan = draft(goal, have, stored, stationsNear, List.of(), Map.of());
+        if (!faster) return plan;
+        chosen = List.of();
+        plan = withFasterTools(plan, goal, have, stored, stationsNear);
+        return spareTools ? withSpares(plan, goal, have, stored, stationsNear) : plan;
+    }
+
+    // ----------------------------------------------------------------------------------------------- faster tools
+
+    /** {@code count} more of a tool the plan could do without, got before anything else. */
+    record Tool(String item, int count) { }
+
+    /**
+     * What a plan costs besides breaking blocks, in ticks, from 1163 recorded runs : getting to a block took 20 for
+     * dirt, 20 to 30 for stone, 40 for a log, so about 20 for each unit of {@link Source#cost()}; a stone pickaxe with
+     * its sticks about 5 s, so 40 for each step.
+     */
+    private static final int REACH = 20, STEP = 40;
+    /** Going somewhere else: to another kind of block than the last one, or to storage (a guess: 10 s). */
+    private static final int GO = 200;
+    /**
+     * A tool is made when it saves clearly more than it costs: half as much again, and 30 s at least. (It was 10 s. A short dig for a tool's stone,
+     * or a shovel for 32 dirt, is one more way into a hole the bot does not get out of: two places of 756 were lost for certain for that.)
+     */
+    private static final double CLEARLY = 1.5;
+    static final int WORTH = 600;
+    /**
+     * No spare is made for speed when more than this many tools would be carried: a pickaxe, an axe and a shovel, the wooden
+     * pickaxe that the first cobblestone takes, and one spare. The rest of a very large dig gets its tools when these are worn out.
+     * One tool faster than all there are for a dig is no spare: it is made whatever is carried ({@link #isNew}).
+     */
+    private static final int MOST_TOOLS = 5;
+
+    /** {@code count} more of a tool to try, and about the most ticks they can take off the plan: there from the start, for nothing. */
+    private record Try(String tool, int count, double most) { }
+
+    /**
+     * {@code plan}, or the plan that first gets the tools that pay for themselves. Each tool is tried by planning with
+     * it: what it costs is what the longer plan takes when the tool is not used, what it saves is what using it then
+     * takes off, so wood, a table or a wooden pickaxe the plan needs anyway cost nothing, whatever is dug. The best one is
+     * kept and another tried on top of it. Those that could save most are tried first, and none that can't beat the best so
+     * far (each try is a whole plan, made between two ticks of the client). The next round weighs it all again: what is
+     * already had for the tool makes it cheaper.
+     */
+    private Plan withFasterTools(Plan plan, Map<String, Integer> goal, Map<String, Integer> have, Map<String, Integer> stored, Set<String> near) {
+        List<Tool> tools = List.of();
+        while (true) {
+            double before = ticks(plan, have, null, null), gain = 0;
+            Plan best = null;
+            List<Tool> bestTools = null;
+            for (Try t : worthTrying(plan, goal, have, stored, tools, before)) {
+                if (t.most() <= gain) break;
+                List<Tool> with = more(tools, t);
+                int first = isNew(t.tool(), plan, have, tools) ? 1 : 0;
+                Plan p;
+                try {
+                    p = draft(goal, have, stored, near, with, Map.of());
+                    int over = toolsCarried(p, have) - MOST_TOOLS, fewer = Math.max(first, t.count() - over);
+                    if (over > 0 && fewer == 0) continue;
+                    if (over > 0 && fewer < t.count()) {   // (the plan makes tools of its own besides: fewer of these)
+                        t = new Try(t.tool(), fewer, t.most());
+                        with = more(tools, t);
+                        p = draft(goal, have, stored, near, with, Map.of());
+                    }
+                } catch (IllegalStateException x) { continue; }   // no way to the tool
+                if (t.count() > first && toolsCarried(p, have) > MOST_TOOLS || !p.cannot().keySet().equals(plan.cannot().keySet())) continue;
+                double unused = ticks(p, have, t, null), cost = unused - before, saved = unused - ticks(p, have, null, null);
+                if (saved < CLEARLY * cost || saved - cost < WORTH || saved - cost <= gain) continue;
+                gain = saved - cost;
+                best = p;
+                bestTools = with;
+            }
+            if (best == null) return plan;
+            plan = best;
+            chosen = tools = bestTools;
+        }
+    }
+
+    /** Per plan: the faster tools it was made with. */
+    private List<Tool> chosen = List.of();
+
+    /** Digging that no plan knows of (the way to a block, a block that falls): a tenth on top. */
+    private static final double WEAR = 1.1;
+    /** So many tools are made at one table, about: with those carried they are {@link #MOST_TOOLS}. For the next ones it is far behind. */
+    private static final int PER_TABLE = 3;
+
+    /** Of each material for spares so much is carried at most: 64 sticks are 32 pickaxes, 4,000 blocks. */
+    private static final int MOST_MATERIAL = 64;
+
+    /** {@code plan}, or the same with the materials for the tools it wears out and does not make ({@link #spares}) got first. */
+    private Plan withSpares(Plan plan, Map<String, Integer> goal, Map<String, Integer> have, Map<String, Integer> stored, Set<String> near) {
+        Map<List<String>, Integer> spares = spares(plan, have);
+        if (spares.isEmpty()) return plan;
+        // a stack of each at most; and what is left of it is used before more is fetched, not made up to a stack again at every tool
+        spares.replaceAll((options, n) -> {
+            if (n <= MOST_MATERIAL) return n;
+            int there = 0;
+            for (String o : options) there += have.getOrDefault(o, 0);
+            return there >= MOST_MATERIAL / 4 ? Math.min(there, MOST_MATERIAL) : MOST_MATERIAL;
+        });
+        Plan p;
+        try {
+            p = draft(goal, have, stored, near, chosen, spares);
+        } catch (IllegalStateException x) { return plan; }
+        return p.cannot().keySet().equals(plan.cannot().keySet()) ? p : plan;
+    }
+
+    /**
+     * What the tools are made of that the plan's digs wear out beyond those carried and those it makes: options -> how many. A dig's spares are the
+     * best tool of wood or stone it is dug with, else the cheapest that will do; what the dig itself brings is left out (cobblestone for the pickaxe, all but the
+     * cobblestone for the axe).
+     */
+    Map<List<String>, Integer> spares(Plan plan, Map<String, Integer> have) {
+        Map<String, Double> uses = usesThere(have);
+        Map<List<String>, Integer> out = new LinkedHashMap<>();
+        Map<List<String>, Integer> table = null;
+        int atTable = 0;
+        for (Step s : plan.steps()) {
+            if (s instanceof Step.Take t && digSpeeds.uses().containsKey(t.item())) uses.merge(t.item(), (double) t.count() * digSpeeds.uses().get(t.item()), Double::sum);
+            if (s instanceof Step.Craft c && digSpeeds.uses().containsKey(c.recipe().output())) uses.merge(c.recipe().output(), (double) c.times() * digSpeeds.uses().get(c.recipe().output()), Double::sum);
+            if (!(s instanceof Step.Gather g)) continue;
+            Source src = g.source();
+            double left = blocks(g) * WEAR;
+            String tool, last = null;
+            boolean any = false;
+            while (left > 0 && (tool = digSpeeds.fastest(src, uses.keySet())) != null) {
+                // (a slower one left over, the wooden pickaxe of the first cobblestone, is not what the dig goes on with)
+                if (last != null && digSpeeds.ticks(src, tool) > digSpeeds.ticks(src, last)) break;
+                double m = Math.min(left, uses.get(tool));
+                left -= m;
+                any = true;
+                if (last == null && rawRecipe(tool) != null) last = tool;
+                if (uses.merge(tool, -m, Double::sum) <= 0) uses.remove(tool);
+            }
+            if (left <= 0 || !any) continue;
+            if (last == null) last = digSpeeds.fastest(src, digSpeeds.uses().keySet().stream().filter(t -> rawRecipe(t) != null).toList());   // (an iron one: the next is of stone)
+            Recipe r = last == null ? null : rawRecipe(last);
+            // stone will not do (diamonds, redstone): the cheapest that does, its ingots and all
+            if (r == null) for (String t : src.tools()) {
+                if (!digSpeeds.uses().containsKey(t) || madeFrom(t, src.item())) continue;
+                for (Recipe q : byOutput.getOrDefault(t, List.of())) if (recipeCost(q) < (r == null ? INF : recipeCost(r))) { r = q; last = t; }
+            }
+            if (r == null) continue;
+            // (by hand it takes longer, but for a few blocks no tool is made)
+            if (src.tools().isEmpty() && left * (digSpeeds.ticks(src, DigSpeeds.HAND) - digSpeeds.ticks(src, last)) < WORTH) continue;
+            int n = (int) Math.ceil(left / digSpeeds.uses().get(last));
+            if (Sources.DEEP.contains(src.item())) n = Math.max(n, 2);   // (with none left it makes two, see hold)
+            uses.merge(last, n * digSpeeds.uses().get(last) - left, Double::sum);
+            for (var e : slots(r).entrySet()) if (!digs(g, e.getKey())) out.merge(e.getKey(), n * e.getValue(), Integer::sum);
+            Recipe tr = r.station() == Recipe.Station.TABLE ? rawRecipe(TABLE) : null;
+            if (tr == null || slots(tr).keySet().stream().allMatch(o -> digs(g, o))) continue;
+            table = slots(tr);
+            atTable += n;
+        }
+        if (table != null) for (var e : table.entrySet()) out.merge(e.getKey(), (atTable + PER_TABLE - 1) / PER_TABLE * e.getValue(), Integer::sum);
+        return out;
+    }
+
+    /** The cheapest of {@code options} is dug, with a tool: cobblestone. */
+    private boolean dug(List<String> options) {
+        String best = null;
+        for (String o : options) if (best == null || cost(o) < cost(best)) best = o;
+        Chain c = cost(best) == INF ? null : chain(best);
+        return c != null && c.raw().equals(best) && !sources.get(best).tools().isEmpty();
+    }
+
+    /** One of {@code options} is made of what the gather brings. */
+    private boolean digs(Step.Gather g, List<String> options) {
+        for (String o : options) {
+            Chain c = cost(o) == INF ? null : chain(o);
+            if (c != null && (c.raw().equals(g.item()) || g.anyOf().contains(c.raw()))) return true;
+        }
+        return false;
+    }
+
+    /** Whether {@code tool} digs something in the plan faster than every tool carried or {@code already} chosen. */
+    private boolean isNew(String tool, Plan plan, Map<String, Integer> have, List<Tool> already) {
+        Set<String> there = new HashSet<>();
+        for (String t : digSpeeds.uses().keySet()) if (have.getOrDefault(t, 0) > 0) there.add(t);
+        for (Tool t : already) there.add(t.item());
+        for (Step s : plan.steps()) {
+            if (!(s instanceof Step.Gather g)) continue;
+            String best = digSpeeds.fastest(g.source(), there);
+            if (digSpeeds.ticks(g.source(), tool) < digSpeeds.ticks(g.source(), best == null ? DigSpeeds.HAND : best)) return true;
+        }
+        return false;
+    }
+
+    private static List<Tool> more(List<Tool> tools, Try t) {
+        List<Tool> out = new ArrayList<>(tools);
+        for (int i = 0; i < out.size(); i++) if (out.get(i).item().equals(t.tool())) { out.set(i, new Tool(t.tool(), out.get(i).count() + t.count())); return out; }
+        out.add(new Tool(t.tool(), t.count()));
+        return out;
+    }
+
+    /** The tools carried and those the plan still gets. */
+    private int toolsCarried(Plan plan, Map<String, Integer> have) {
+        int n = 0;
+        for (String t : digSpeeds.uses().keySet()) n += have.getOrDefault(t, 0);
+        for (Step s : plan.steps()) {
+            if (s instanceof Step.Take t && digSpeeds.uses().containsKey(t.item())) n += t.count();
+            if (s instanceof Step.Craft c && digSpeeds.uses().containsKey(c.recipe().output())) n += c.times();
+        }
+        return n;
+    }
+
+    /**
+     * The tools stored, or made of wood or stone, that might pay on this plan, the most promising first: one of each, and
+     * as many as the digs wear out (the last at least half: table and wood may pay for several only).
+     */
+    private List<Try> worthTrying(Plan plan, Map<String, Integer> goal, Map<String, Integer> have, Map<String, Integer> stored, List<Tool> already, double before) {
+        List<Try> out = new ArrayList<>();
+        int room = MOST_TOOLS - toolsCarried(plan, have);
+        // the tools the plan makes by itself, by kind: with a better one it does without all but the first (two wooden pickaxes)
+        Map<String, Integer> own = new HashMap<>();
+        for (Step s : plan.steps()) if (s instanceof Step.Craft c && digSpeeds.uses().containsKey(c.recipe().output())) own.merge(kind(c.recipe().output()), c.times(), Integer::sum);
+        for (Tool a : already) own.merge(kind(a.item()), -a.count(), Integer::sum);
+        for (String t : new java.util.TreeSet<>(digSpeeds.uses().keySet())) {
+            int most = Math.max(room + Math.max(0, own.getOrDefault(kind(t), 0) - 1), isNew(t, plan, have, already) ? 1 : 0);
+            for (Tool a : already) if (a.item().equals(t)) most = Math.min(most, 1);   // (more of them only one by one)
+            if (!ofRawItems(t)) most = Math.min(most, stored.getOrDefault(t, 0) - plan.take().getOrDefault(t, 0));
+            double blocks = 0;
+            for (Step s : plan.steps()) if (s instanceof Step.Gather g && digSpeeds.ticks(g.source(), t) < digSpeeds.ticks(g.source(), DigSpeeds.HAND)) blocks += blocks(g);
+            most = (int) Math.min(most, Math.max(1, Math.round(blocks / digSpeeds.uses().get(t))));
+            if (goal.containsKey(t) || blocks == 0) continue;
+            for (int n = 1; n <= most; n += Math.max(1, most - 1)) {
+                Try y = new Try(t, n, 0);
+                double saves = before - ticks(plan, have, null, y);
+                if (saves >= WORTH) out.add(new Try(t, n, saves));
+            }
+        }
+        out.sort((a, b) -> Double.compare(b.most(), a.most()));
+        return out;
+    }
+
+    /** "pickaxe" of "stone_pickaxe". */
+    private static String kind(String tool) { return tool.substring(tool.lastIndexOf('_') + 1); }
+
+    /** How many blocks a gather breaks. */
+    private static double blocks(Step.Gather g) { return g.count() * Sources.blocksPerItem(g.source().blocks().get(0), g.item()); }
+
+    /** Whether a tool is crafted of what is gathered near the surface and crafted by hand (wood, sticks, cobblestone): iron or diamonds are not spent on speed. */
+    private boolean ofRawItems(String tool) { return rawRecipe(tool) != null; }
+
+    private Recipe rawRecipe(String item) {
+        for (Recipe r : byOutput.getOrDefault(item, List.of())) {
+            if (r.station() != Recipe.Station.FURNACE && r.slots().stream().allMatch(s -> s.stream().anyMatch(o -> plain(chain(o))))) return r;
+        }
+        return null;
+    }
+
+    private static boolean plain(Chain c) { return c != null && !Sources.DEEP.contains(c.raw()); }
+
+    /**
+     * About how long a plan takes, in ticks, smelting left out: every block is broken with the fastest tool there is by
+     * then, until it is worn out. {@code unused}: tools that are got but not used (what the plan would take without
+     * their help); {@code extra}: tools that are there from the start; null: none.
+     */
+    private double ticks(Plan plan, Map<String, Integer> have, Try unused, Try extra) {
+        Map<String, Double> uses = usesThere(have);
+        if (extra != null) uses.merge(extra.tool(), (double) extra.count() * digSpeeds.uses().get(extra.tool()), Double::sum);
+        int idle = unused == null ? 0 : unused.count();
+        double sum = plan.take().isEmpty() ? 0 : GO;
+        String at = null;
+        for (Step s : plan.steps()) {
+            String made = null;
+            int n = 0;
+            if (s instanceof Step.Take t) { made = t.item(); n = t.count(); }
+            else sum += s instanceof Step.Gather g && !g.source().blocks().get(0).equals(at) ? GO : STEP;
+            if (s instanceof Step.Craft c) { made = c.recipe().output(); n = c.times() * c.recipe().count(); }
+            if (idle > 0 && unused.tool().equals(made)) { int i = Math.min(idle, n); idle -= i; n -= i; }
+            if (n > 0 && digSpeeds.uses().containsKey(made)) uses.merge(made, (double) n * digSpeeds.uses().get(made), Double::sum);
+            if (!(s instanceof Step.Gather g)) continue;
+            Source src = g.source();
+            at = src.blocks().get(0);
+            sum += g.count() * reach(src) * REACH;
+            double left = blocks(g);
+            String tool;
+            while (left > 0 && (tool = digSpeeds.fastest(src, uses.keySet())) != null) {
+                double m = Math.min(left, uses.get(tool));
+                sum += m * digSpeeds.ticks(src, tool);
+                left -= m;
+                if (uses.merge(tool, -m, Double::sum) <= 0) uses.remove(tool);
+            }
+            if (left <= 0) continue;
+            // none left: by hand, or with the slowest tool that gets the drop, stopping to make one whenever it is worn out
+            String slow = DigSpeeds.HAND;
+            for (String t : src.tools()) if (digSpeeds.uses().containsKey(t) && (slow.isEmpty() || digSpeeds.ticks(src, t) > digSpeeds.ticks(src, slow))) slow = t;
+            sum += left * digSpeeds.ticks(src, slow);
+            if (!slow.isEmpty()) sum += Math.ceil(left / digSpeeds.uses().get(slow)) * GO;
+        }
+        return sum;
+    }
+
+    /** How many blocks the carried tools still break, per kind. */
+    private Map<String, Double> usesThere(Map<String, Integer> have) {
+        Map<String, Double> uses = new HashMap<>();
+        for (var e : digSpeeds.uses().entrySet()) {
+            int n = have.getOrDefault(e.getKey(), 0);
+            if (n > 0) uses.put(e.getKey(), (double) usesLeft.getOrDefault(e.getKey(), n * e.getValue()));
+        }
+        return uses;
+    }
+
+    /**
+     * Whether what the goal is still short of waits for its turn instead of being set aside at once (only with
+     * {@link #digSpeeds}). Set aside at once, the 3 cobblestone dug for a pickaxe, or the log for sticks, go to the goal's
+     * 900 at the next plan and are gathered again, every round. In turn, the tools and the goal's earlier items use them
+     * first, and the goal's count is made up once. Not for a tool, nor for what can't be got again.
+     */
+    private boolean waits(String item) { return faster && !digSpeeds.uses().containsKey(item) && cost(item) < INF; }
+
+    /** Per plan: faster tools are weighed. */
+    private boolean faster;
+
+    /** One plan: {@code tools} first (empty: only those a drop needs), then what {@code spares} are made of (options -> how many), then the goal. */
+    private Plan draft(Map<String, Integer> goal, Map<String, Integer> have, Map<String, Integer> stored, Set<String> stationsNear, List<Tool> tools, Map<List<String>, Integer> spares) {
         longDig = oneWooden = false;
-        Plan plan = plan1(goal, have, stored, stationsNear, seenBlocks);
+        Plan plan = plan1(goal, have, stored, stationsNear, tools, spares);
         if (!oneWooden) return plan;
         // the blocks one wooden pickaxe is for come from several needs (40 cobblestone for the goal, 24 to smelt, 8 for the furnace): more than
         // it lasts in all, and the plan is made again with two
@@ -905,22 +1411,17 @@ public final class Planner {
         for (Step s : plan.steps()) {
             if (s instanceof Step.Craft c && c.recipe().output().endsWith("_pickaxe") && !c.recipe().output().startsWith("wooden_")) break;   // (the rest is dug with that)
             if (s instanceof Step.Gather g && g.source().tools().stream().anyMatch(t -> t.startsWith("wooden_"))) dug += g.count();
+            if (s instanceof Step.Harden h) dug += h.times();
         }
         if (dug <= 45) return plan;
         longDig = true;
-        return plan1(goal, have, stored, stationsNear, seenBlocks);
+        return plan1(goal, have, stored, stationsNear, tools, spares);
     }
 
     /** Per plan: one wooden tool will not last for all it has to dig; and whether the plan made do with one. */
     private boolean longDig, oneWooden;
 
-    private Plan plan1(Map<String, Integer> goal, Map<String, Integer> have, Map<String, Integer> stored, Set<String> stationsNear, Set<String> seenBlocks) {
-        seen = seenBlocks;
-        portalNear = stationsNear.contains(PORTAL);
-        carriedForTrip.clear();
-        for (var e : Map.of(OBSIDIAN, PORTAL_OBSIDIAN, IGNITER, 1, COBBLESTONE, portalNear ? TRIP_COBBLESTONE : PORTAL_COBBLESTONE).entrySet())
-            if (have.getOrDefault(e.getKey(), 0) + stored.getOrDefault(e.getKey(), 0) >= e.getValue()) carriedForTrip.add(e.getKey());
-        computeCosts();
+    private Plan plan1(Map<String, Integer> goal, Map<String, Integer> have, Map<String, Integer> stored, Set<String> stationsNear, List<Tool> tools, Map<List<String>, Integer> spares) {
         Draft d = new Draft(have, stored);
         if (stationsNear.contains(TABLE)) d.stationReady.add(Recipe.Station.TABLE);
         d.kit = goal.containsKey(OBSIDIAN) && cost(OBSIDIAN) < INF;
@@ -937,9 +1438,11 @@ public final class Planner {
                 last.put(e.getKey(), e.getValue());
                 continue;
             }
-            int left = e.getValue() - d.take(e.getKey(), e.getValue());
+            int left = e.getValue() - d.has(e.getKey());
             if (left > 0) missing.put(e.getKey(), left);
-            left -= d.take(e.getKey(), d.fromStore(e.getKey(), left));
+            left -= d.stored(e.getKey());
+            if (left > 0 && waits(e.getKey())) { rest.put(e.getKey(), left); continue; }
+            left = d.setAside(e.getKey(), e.getValue());
             if (left < e.getValue() && d.lend()) d.aside.put(e.getKey(), e.getValue() - left);
             if (left > 0) rest.put(e.getKey(), left);
         }
@@ -958,10 +1461,18 @@ public final class Planner {
             rest = order;
             if (toMake) d.attempt(d::ironForObsidian);   // (when it fails, the obsidian's own expansion below says why)
         }
+        Set<String> waiting = new java.util.LinkedHashSet<>(rest.keySet());
+        d.waiting(waiting);
+        if (!tools.isEmpty()) d.toolsFirst(tools, spares);
+        // (used up by this plan as far as the rest of it goes: carried along. No way to them: the plan does without)
+        if (!spares.isEmpty()) d.attempt(() -> spares.forEach((options, n) -> d.need(options, n, 1, new HashMap<>())));
         // the cheapest first is not needed for correctness; the goal's order is kept (deterministic)
         for (var e : rest.entrySet()) {
             String item = e.getKey();
             if (cannot.containsKey(item)) continue;
+            waiting.remove(item);
+            d.waiting(waiting);
+            if (waits(item)) e.setValue(d.setAside(item, goal.get(item)));
             // when the expansion can't follow, this item is left out and the rest planned
             String m = d.attempt(() -> {
                 int left = e.getValue();
@@ -1033,9 +1544,13 @@ public final class Planner {
 
     /** Why v1 can't get an item: the first raw item down its cheapest-looking recipe that it can't get. */
     String why(String item, int depth) {
+        if (gaveUp.containsKey(item)) return gaveUp.get(item);
         if (Sources.MOB.contains(item)) return "needs mobs";
         if (nether.containsKey(item)) return "needs a nether portal (" + why(cost(OBSIDIAN) == INF ? OBSIDIAN : IGNITER, depth + 1) + ")";
         if (Sources.OTHER_DIMENSION.contains(item)) return "needs the nether or the end";
+        Source mob = sources.get(item);
+        // a mob's item: its tool is what is missing, not the ingredients of its other recipes (string, another wool)
+        if (mob != null && mob.entity() != null) return "needs a tool v1 can't make (" + String.join(" or ", mob.tools()) + ")";
         if (depth < 4) {
             for (Recipe r : byOutput.getOrDefault(item, List.of())) {
                 for (List<String> slot : r.slots()) {

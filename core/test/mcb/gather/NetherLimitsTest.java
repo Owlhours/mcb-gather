@@ -46,6 +46,14 @@ class NetherLimitsTest {
         assertTrue(low.leaveOut(5, 32, 0));
     }
 
+    /** Magma block and soul sand lie between the lava sea and 40: a trip after them digs down to 33, any other stays at 40. */
+    @Test void goodsThatLieLow() {
+        NetherLimits magma = new NetherLimits(new GameClock(() -> now), new Cell(100, 70, -50)).after(java.util.List.of("quartz", "magma_block"));
+        assertFalse(magma.leaveOut(100, 33, -50));
+        assertTrue(magma.leaveOut(100, 32, -50));
+        assertTrue(new NetherLimits(new GameClock(() -> now), new Cell(100, 70, -50)).after(java.util.List.of("quartz")).leaveOut(100, 39, -50));
+    }
+
     @Test void tenMinutes() {
         now += 599_999;
         assertNull(at(100, 70, -50));

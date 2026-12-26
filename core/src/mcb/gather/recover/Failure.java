@@ -143,8 +143,11 @@ public record Failure(Kind kind, Set<String> items, String text, String what, St
         return switch (step) {
             case null -> Set.of();
             case Step.Gather g -> new TreeSet<>(g.anyOf());
+            case Step.Hunt h -> Set.of(h.item());
+            case Step.Strip sp -> Set.of(sp.recipe().output());
             case Step.Craft c -> Set.of(c.recipe().output());
             case Step.Smelt s -> Set.of(s.recipe().output());
+            case Step.Harden h -> Set.of(h.recipe().output());
             case Step.Take t -> Set.of(t.item());
             case Step.Fill f -> Set.of(f.item());
             case Step.Obsidian o -> Set.of(mcb.gather.Planner.OBSIDIAN);

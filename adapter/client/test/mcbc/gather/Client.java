@@ -73,6 +73,7 @@ public final class Client {
         set(LocalPlayer.class, "minecraft", me, mc);
         set(Minecraft.class, "tutorial", mc, make(net.minecraft.client.tutorial.Tutorial.class));
         set(Player.class, "abilities", me, new net.minecraft.world.entity.player.Abilities());
+        set(Player.class, "gameProfile", me, new com.mojang.authlib.GameProfile(java.util.UUID.randomUUID(), "me"));
         me.input = new net.minecraft.client.player.ClientInput();
         set(net.minecraft.world.entity.Entity.class, "level", me, level);
         level.chunk = make(Chunk.class);
@@ -92,6 +93,7 @@ public final class Client {
         hands.boxes = new LinkedHashMap<>();
         hands.furnaces = new LinkedHashMap<>();
         hands.tableMakes = net.minecraft.world.item.ItemStack.EMPTY;   // (made without its initialisers)
+        hands.level = level;
         mc.level = level; mc.player = me; mc.gameMode = hands;
         me.at(new BlockPos(0, 64, 0));
         set(Minecraft.class, "gui", mc, make(net.minecraft.client.gui.Gui.class));
@@ -110,6 +112,19 @@ public final class Client {
     public Minecraft mc() { return mc; }
     public LocalPlayer player() { return me; }
     public void put(BlockPos p, BlockState s) { level.blocks.put(p, s); }
+
+    /** What holding the attack on a set-down shulker box does: it is broken and picked up with its contents. */
+    void breakBox() {
+        BlockPos p = AimFree.digTarget;
+        if (p == null || !mc.options.keyAttack.isDown() || !level.getBlockState(p).is(Blocks.SHULKER_BOX)) return;
+        level.blocks.put(p, Blocks.AIR.defaultBlockState());
+        net.minecraft.world.item.ItemStack box = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.SHULKER_BOX);
+        SimpleContainer in = hands.boxes.remove(p);
+        List<net.minecraft.world.item.ItemStack> stacks = new ArrayList<>();
+        for (int i = 0; i < in.getContainerSize(); i++) stacks.add(in.getItem(i));
+        box.set(net.minecraft.core.component.DataComponents.CONTAINER, net.minecraft.world.item.component.ItemContainerContents.fromItems(stacks));
+        me.getInventory().add(box);
+    }
 
     /** A chest at p with room for {@code slots} stacks. */
     SimpleContainer chest(BlockPos p) {
@@ -149,6 +164,8 @@ public final class Client {
     static final class Level extends ClientLevel {
         Map<BlockPos, BlockState> blocks;
         boolean sky;
+        /** The entities lying about (null: none). */
+        List<net.minecraft.world.entity.Entity> entities;
         Chunk chunk;
         /** Other players in the world. */
         List<net.minecraft.client.player.AbstractClientPlayer> others;
@@ -156,11 +173,25 @@ public final class Client {
         @Override public BlockState getBlockState(BlockPos p) { return blocks.getOrDefault(p, (p.getY() < 64 ? Blocks.STONE : Blocks.AIR).defaultBlockState()); }
         @Override public FluidState getFluidState(BlockPos p) { return getBlockState(p).getFluidState(); }
         @Override public BlockEntity getBlockEntity(BlockPos p) { return null; }
+        /** Items lying about, for the searches by class (none unless a test puts some). */
+        List<net.minecraft.world.entity.Entity> lying;
         @Override public List<net.minecraft.world.entity.Entity> getEntities(net.minecraft.world.entity.Entity e, net.minecraft.world.phys.AABB b, java.util.function.Predicate<? super net.minecraft.world.entity.Entity> t) { return List.of(); }
         @Override public List<net.minecraft.world.phys.shapes.VoxelShape> getEntityCollisions(net.minecraft.world.entity.Entity e, net.minecraft.world.phys.AABB b) { return List.of(); }
+        @Override public <T extends net.minecraft.world.entity.Entity> List<T> getEntitiesOfClass(Class<T> c, net.minecraft.world.phys.AABB b, java.util.function.Predicate<? super T> t) {
+            List<T> out = new ArrayList<>();
+            if (entities != null) for (var e : entities) if (c.isInstance(e) && b.intersects(e.getBoundingBox())) out.add(c.cast(e));
+            if (lying != null) for (var e : lying) if (c.isInstance(e) && t.test(c.cast(e))) out.add(c.cast(e));
+            return out;
+        }
         @Override public net.minecraft.world.level.border.WorldBorder getWorldBorder() { return new net.minecraft.world.level.border.WorldBorder(); }
         @Override public List<net.minecraft.client.player.AbstractClientPlayer> players() { return others == null ? List.of() : others; }
         @Override public long getGameTime() { return 1000; }
+        @Override public Iterable<net.minecraft.world.entity.Entity> entitiesForRendering() { return entities == null ? List.of() : entities; }
+        @Override public long getOverworldClockTime() { return 1000; }
+        net.minecraft.world.Difficulty difficulty;
+        @Override public net.minecraft.world.Difficulty getDifficulty() { return difficulty == null ? net.minecraft.world.Difficulty.PEACEFUL : difficulty; }
+        net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dim;
+        @Override public net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension() { return dim == null ? super.dimension() : dim; }
         @Override public boolean isRainingAt(BlockPos p) { return false; }
         @Override public boolean isRaining() { return false; }
         @Override public boolean canSeeSky(BlockPos p) { return sky; }
@@ -199,6 +230,7 @@ public final class Client {
             set(net.minecraft.world.entity.Entity.class, "bb", this, new net.minecraft.world.phys.AABB(p.getX() + 0.2, p.getY(), p.getZ() + 0.2, p.getX() + 0.8, p.getY() + 1.8, p.getZ() + 0.8));
         }
         @Override public boolean onClimbable() { return false; }
+        @Override public double blockInteractionRange() { return 4.5; }
         boolean air;
         @Override public boolean onGround() { return !air; }
         @Override public boolean isDeadOrDying() { return dead; }
@@ -253,6 +285,9 @@ public final class Client {
         }
         /** The blocks clicked with the use button, in order. */
         List<BlockPos> used;
+        Level level;
+        /** A block item used where no container is (a test's placing). */
+        java.util.function.Consumer<BlockHitResult> place;
         /** Ticks from a click to the menu (0: at once); {@link #tick} opens what is due. */
         int delay, now;
         List<Object[]> due;
@@ -266,6 +301,13 @@ public final class Client {
             }
         }
         private Hands() { super(null, null); }
+        /** What a break leads to (the test's world), for the blocks the guard lets through (the mixin's part, not applied here). */
+        java.util.function.Consumer<BlockPos> onBreak;
+        @Override public boolean startDestroyBlock(BlockPos p, Direction face) {
+            if (!BaseGuard.allowsBreak(p)) return false;
+            if (onBreak != null) onBreak.accept(p.immutable());
+            return true;
+        }
         @Override public void handleContainerInput(int id, int slot, int button, ContainerInput in, Player p) {
             clicks++;
             if (p.containerMenu.containerId != id) return;   // (as the game does: clicks for a menu that is not the open one are dropped)
@@ -303,6 +345,24 @@ public final class Client {
             SimpleContainer f = furnaces.get(hit.getBlockPos());
             if (f != null) return open(p, id -> new net.minecraft.world.inventory.FurnaceMenu(id, p.getInventory(), f, new net.minecraft.world.inventory.SimpleContainerData(4)));
             SimpleContainer c = boxes.get(hit.getBlockPos());
+            if (c == null && place != null) { place.accept(hit); return InteractionResult.SUCCESS; }
+            BlockPos above = hit.getBlockPos().above();
+            if (c == null && level != null && hit.getDirection() == Direction.UP && p.getInventory().getSelectedItem().is(net.minecraft.world.item.Items.CHEST) && level.getBlockState(above).isAir()) {
+                level.blocks.put(above, Blocks.CHEST.defaultBlockState());   // (a chest put down on the block clicked)
+                boxes.put(above, new SimpleContainer(27));
+                p.getInventory().getSelectedItem().shrink(1);
+                return InteractionResult.SUCCESS;
+            }
+            var held = p.getInventory().getSelectedItem();
+            if (c == null && level != null && hit.getDirection() == Direction.UP && ShulkerCache.isBox(held) && level.getBlockState(above).isAir()) {
+                level.blocks.put(above, Blocks.SHULKER_BOX.defaultBlockState());   // (a shulker box set down, with what it holds)
+                SimpleContainer in = new SimpleContainer(27);
+                int i = 0;
+                for (var s : ShulkerCache.inside(held)) in.setItem(i++, s.copy());
+                boxes.put(above, in);
+                held.shrink(1);
+                return InteractionResult.SUCCESS;
+            }
             if (c == null) return putDown(p, hit);
             if (delay > 0) { if (due == null) due = new ArrayList<>(); due.add(new Object[] {now + delay, ++ids, c}); return InteractionResult.SUCCESS; }
             p.containerMenu = ChestMenu.threeRows(++ids, p.getInventory(), c);
@@ -353,7 +413,9 @@ public final class Client {
     /** One action, ticked until it ends (or {@code max} ticks): its result, or null. */
     String play(Object action, int max) {
         try {
-            var tick = action.getClass().getDeclaredMethod("tick", Minecraft.class);
+            java.lang.reflect.Method tick = null;
+            for (Class<?> k = action.getClass(); tick == null; k = k.getSuperclass())   // (an action may inherit it)
+                try { tick = k.getDeclaredMethod("tick", Minecraft.class); } catch (NoSuchMethodException e) { if (k.getSuperclass() == null) throw e; }
             tick.setAccessible(true);
             for (int i = 0; i < max; i++) { String r = (String) tick.invoke(action, mc); if (r != null) return r; }
             return null;

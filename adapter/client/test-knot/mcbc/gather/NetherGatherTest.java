@@ -101,7 +101,7 @@ class NetherGatherTest {
     void out(String item, int n) {
         held(k -> false);
         run = (NetherRun) TestWorld.make("mcbc.gather.NetherRun", NetherRun.Mode.GATHER);
-        for (var e : Map.of("want", item, "wanted", n, "plan", PLAN, "home", PLAN, "stepSide", 1, "tunnelColumn", 1, "entries", 1, "phase", "securing").entrySet()) TestClient.set(run, e.getKey(), e.getValue());
+        for (var e : Map.of("wants", new java.util.LinkedHashMap<>(Map.of(item, n)), "plan", PLAN, "home", PLAN, "stepSide", 1, "tunnelColumn", 1, "entries", 1, "phase", "securing").entrySet()) TestClient.set(run, e.getKey(), e.getValue());
         TestClient.set(run, "saved", GatherBaritone.Saved.apply(List.of()));
         GatherBaritone.neverBreak(List.of(Blocks.OBSIDIAN, Blocks.COBBLESTONE));
         GatherBaritone.avoidPortals(true);

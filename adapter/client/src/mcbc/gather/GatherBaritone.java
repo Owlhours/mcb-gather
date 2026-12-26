@@ -242,6 +242,31 @@ final class GatherBaritone {
         BaritoneAPI.getSettings().acceptableThrowawayItems.value = new ArrayList<>(items);
     }
 
+    /** While {@link #hold} is on, Baritone stands still at the next safe point and keeps what it was doing (its own way to be paused: a
+     *  process of higher priority that is temporary, so the mining or walking process under it is not told that it lost control). */
+    private static final class Hold implements baritone.api.process.IBaritoneProcess {
+        boolean on;
+        @Override public boolean isActive() { return on; }
+        @Override public baritone.api.process.PathingCommand onTick(boolean calcFailed, boolean safe) {
+            return new baritone.api.process.PathingCommand(null, baritone.api.process.PathingCommandType.REQUEST_PAUSE);
+        }
+        @Override public boolean isTemporary() { return true; }
+        @Override public void onLostControl() { }
+        @Override public double priority() { return DEFAULT_PRIORITY + 10; }
+        @Override public String displayName0() { return "MCB care"; }
+    }
+    private static Hold hold;
+
+    /** Baritone stands still (true) or goes on with what it was doing (false). */
+    static void hold(boolean on) {
+        if (hold == null) {
+            if (!on) return;
+            hold = new Hold();
+            b().getPathingControlManager().registerProcess(hold);
+        }
+        hold.on = on;
+    }
+
     static void cancel() {
         last = null;
         IBaritone x = b();

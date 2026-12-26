@@ -17,6 +17,7 @@ import mcb.gather.MenuWork;
 import mcb.gather.CellBuilder;
 import mcb.gather.ObsidianMaker;
 import mcb.gather.PortalPlan;
+import mcb.gather.DigSpeeds;
 import mcb.gather.Plan;
 import mcb.gather.Planner;
 import mcb.gather.Recipe;
@@ -30,10 +31,8 @@ import mcb.schem.Schem;
 import mcbc.Answers;
 import mcbc.GatherBridge;
 import mcbc.McbcMod;
-import net.minecraft.client.KeyMapping;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -101,12 +100,16 @@ public final class GatherRun {
     public String grassText;
     /** What can't be had and is left out of the build, as the player was shown. */
     public GatherBridge.Gaps gaps = new GatherBridge.Gaps();
+    /** (-Dmcbc.concrete=on) A colour it cannot get while it runs goes to {@link #gaps}: out of the goal, not built, and named with the rest. */
+    boolean concrete = mcb.gather.Concrete.ON;
     /** What the player carried at the start that the build does not use: the builder never puts it in a chest. */
     final java.util.Set<Integer> personal = new java.util.HashSet<>();
     final Map<String, String> cannot;
     final GameFacts facts;
     /** The base's storage and the supply containers; null when the base is not used (baseRadius 0). */
-    final Storage storage;
+    Storage storage;
+    /** Bulk gathering ({@link Bulk}), for builds whose material is more than one load; else null. */
+    Bulk bulk;
     State state = State.RUNNING;
     String phase = "planning", pauseReason, endText;
     boolean pass;
@@ -120,7 +123,15 @@ public final class GatherRun {
     private BaseGuard pausedGuard;
     /** Blocks Baritone does not break during a run: the stations and chests it puts down. */
     private static final List<Block> KEEP = List.of(Blocks.CRAFTING_TABLE, Blocks.FURNACE, Blocks.CHEST);
-    private final Set<KeyMapping> heldAtStart = new HashSet<>();
+
+    /** What Baritone must not break on its way; with bulk gathering also shulker boxes (one of its own stands in the world at times). */
+    private List<Block> keep() {
+        if (bulk == null || !ShulkerCache.on) return KEEP;
+        List<Block> all = new ArrayList<>(KEEP);
+        net.minecraft.core.registries.BuiltInRegistries.BLOCK.forEach(b -> { if (b instanceof net.minecraft.world.level.block.ShulkerBoxBlock) all.add(b); });
+        return all;
+    }
+    private final OwnerKeys ownerKeys = new OwnerKeys();
     private Action action;
     /** Cells where a station would not go down (blocked for a reason it can't see). */
     final Set<BlockPos> badSpots = new HashSet<>();
@@ -133,8 +144,14 @@ public final class GatherRun {
     /** The next walk home may dig and place from the start (recovery: the walk that placed nothing failed). */
     private boolean digHome;
     /** While set, the run first gets these (the chests for the build site) and puts them down there. */
-    private Map<String, Integer> depotGoal;
-    private boolean noDepot, hauled, wentToSite;
+    Map<String, Integer> depotGoal;
+    boolean noDepot;
+    private boolean hauled, wentToSite;
+    /** The site's chests took all they can: a trip ended with something left over. */
+    private boolean siteFull;
+    /** -Dmcbc.depotMore=on: the chests of the site are placed from other spots too, and what they can't take the builder fetches itself. */
+    private static final boolean DEPOT_GATHER = !"off".equalsIgnoreCase(System.getProperty("mcbc.depotGather", "on"));
+    private static final boolean DEPOT_MORE = !"off".equalsIgnoreCase(System.getProperty("mcbc.depotMore", "on"));
     /** Items taken out of storage and items left in the site's chest, for the report. */
     final Map<String, Integer> taken = new LinkedHashMap<>(), left = new LinkedHashMap<>();
     int trips, escapes;
@@ -173,9 +190,12 @@ public final class GatherRun {
         String[] why = new String[1];
         GameFacts facts = GameFacts.read(mc, why);
         if (facts == null) return new Preview(null, null, why[0]);
-        String refused = GatherBridge.layoutProblem(mc, name, schem, origin);
+        // (with a survey a named container the build can't use from here is one to carry from; without one nobody would)
+        java.util.Set<BlockPos> feeds = storage == null ? new java.util.HashSet<>(mcbc.McbcBridge.supplies()) : GatherBridge.feeds(mc, name, schem, origin);
+        String refused = GatherBridge.layoutProblem(mc, name, schem, origin, feeds);
+        if (refused == null) refused = farmProblem(schem, origin);
         if (refused != null) return new Preview(null, null, refused);
-        if (storage != null) addSupplies(mc, storage);   // (first: what is off the list by now is not there for the goal either)
+        if (storage != null) addSupplies(mc, storage, feeds::contains);   // (first: what is off the list by now is not there for the goal either)
         BlockPos home = standable(mc.level, homeFor(mc.player.blockPosition(), schem, origin), schem, origin);
         GatherBridge.Gaps gaps = new GatherBridge.Gaps();
         for (int round = 0; ; round++) {
@@ -187,24 +207,51 @@ public final class GatherRun {
             run.gaps = gaps;
             run.grassText = wanted.grass();
             Plan plan = run.plan(mc);
+            // (what only the Nether has, the build sets out for itself)
+            if (!plan.cannot().isEmpty() && facts.netherPlanner != null && GameFacts.netherForBuilds()) {
+                run.toNether = true;
+                Plan with = run.plan(mc);
+                boolean trip = with.steps().stream().anyMatch(s -> s instanceof Step.Trip);
+                if (trip && mc.level.getDifficulty() == net.minecraft.world.Difficulty.PEACEFUL && mc.level.dimension() == net.minecraft.world.level.Level.OVERWORLD) plan = with;
+                else {
+                    run.toNether = false;
+                    if (trip) for (Step s : with.steps()) if (s instanceof Step.Trip t) for (String k : t.items().keySet())
+                        gaps.why().put(GameFacts.item(k), "a trip to the Nether would get it, and it goes there in peaceful worlds only so far (/difficulty peaceful)");
+                }
+            }
             Storage.Held held = storage == null ? null : storage.held();
             Map<String, Integer> rods = mcb.gather.BlazeRods.need(facts.withRods, goal, plan.cannot().keySet(), carried(mc.player), held == null ? Map.of() : held.all());
             boolean peaceful = !rods.isEmpty() && mc.level.getDifficulty() == net.minecraft.world.Difficulty.PEACEFUL;   // (said before the start; the bot never changes it)
-            if (!plan.cannot().isEmpty() && !GatherBridge.gapsMode().equals("no") && round < 6) {
+            if (!plan.cannot().isEmpty() && !GatherBridge.gapsMode().equals("no") && round < 6 + gaps.noFiller().size()) {
                 // (what leans on a gap goes with it, so the bill is made again without both; that may even free material for another)
                 mcb.gather.Gaps.Fit f = mcb.gather.Gaps.fit(goal, run.planner(mc), k -> wanted.build().contains(GameFacts.item(k)));
                 if (!f.gaps().isEmpty()) {
-                    f.gaps().forEach((k, n) -> { gaps.items().merge(GameFacts.item(k), n, Integer::sum); gaps.why().putIfAbsent(GameFacts.item(k), rods.containsKey(k) ? mcb.gather.BlazeRods.why(rods.get(k), peaceful) : f.why().get(k)); });
+                    f.gaps().forEach((k, n) -> {
+                        if (wanted.fillers().contains(GameFacts.item(k))) { gaps.noFiller().add(GameFacts.item(k)); return; }   // (the next cheap item in its place)
+                        gaps.items().merge(GameFacts.item(k), n, Integer::sum); gaps.why().putIfAbsent(GameFacts.item(k), rods.containsKey(k) ? mcb.gather.BlazeRods.why(rods.get(k), peaceful) : f.why().get(k)); });
                     continue;
                 }
             }
-            if (!Boolean.getBoolean("mcbc.obsidian")) gaps.why().computeIfPresent(Items.OBSIDIAN, (k, v) -> "making it on a lava pool is new and off for builds (-Dmcbc.obsidian=true)");
+            if (!GameFacts.obsidianForBuilds()) gaps.why().computeIfPresent(Items.OBSIDIAN, (k, v) -> "making it on a lava pool is switched off (-Dmcbc.obsidian=false)");
             if (!gaps.items().isEmpty() && wanted.build().isEmpty() && !wanted.tools()) return new Preview(null, null, "nothing of it can be built: " + run.leftOut);
             run.cannot.putAll(plan.cannot());
+            if (!run.toNether) for (var e : gaps.why().entrySet()) if (e.getValue().startsWith("a trip to the Nether")) run.cannot.computeIfPresent(GameFacts.id(e.getKey()), (k, v) -> e.getValue());
             rods.forEach((item, n) -> run.cannot.put(item, mcb.gather.BlazeRods.why(n, peaceful)));
-            if (!Boolean.getBoolean("mcbc.obsidian")) run.cannot.computeIfPresent(Planner.OBSIDIAN, (k, v) -> "making it on a lava pool is new and off for builds (-Dmcbc.obsidian=true)");
+            if (!GameFacts.obsidianForBuilds()) run.cannot.computeIfPresent(Planner.OBSIDIAN, (k, v) -> "making it on a lava pool is switched off (-Dmcbc.obsidian=false)");
             return new Preview(run, plan, null);
         }
+    }
+
+    /**
+     * Why a run may not build here: the box would take in a farm or what is kept round it, and the builder is not held back by the
+     * guard. Null: it is clear of them all.
+     */
+    public static String farmProblem(Schem schem, BlockPos origin) {
+        for (mcb.gather.Farm f : FarmStore.here())
+            if (f.kept().overlaps(origin.getX(), origin.getY(), origin.getZ(), schem.sx, schem.sy, schem.sz))
+                return "the build box overlaps the farm " + f.name() + " (" + f.boxText() + ", and the " + mcb.gather.Farm.KEEP_SIDE + " blocks round and "
+                    + mcb.gather.Farm.KEEP_BELOW + " below it that are kept): build elsewhere, or /mcbc farm remove " + f.name();
+        return null;
     }
 
     private static final String NOT_YET = "a supply container not looked into yet";
@@ -240,12 +287,12 @@ public final class GatherRun {
      * Gets {@code n} of {@code item} from the Nether round the player, minding {@code watch}; {@code back} is told when it is over, before anything else moves the player.
      * Null, or why it can't.
      */
-    static String nether(Minecraft mc, String item, int n, NetherWatch watch, java.util.function.Consumer<String> back) {
+    static String nether(Minecraft mc, Map<String, Integer> wants, NetherWatch watch, java.util.function.Consumer<String> back) {
         String[] why = new String[1];
         GameFacts facts = GameFacts.nether(mc, why);
         if (facts == null) return why[0];
         BlockPos at = mc.player.blockPosition();
-        GatherRun run = new GatherRun("nether-" + item, new Schem(1, 1, 1, new char[1]), at, at, new LinkedHashMap<>(Map.of(item, n)), new LinkedHashMap<>(), facts, null);
+        GatherRun run = new GatherRun("nether-" + String.join("-", wants.keySet()), new Schem(1, 1, 1, new char[1]), at, at, new LinkedHashMap<>(wants), new LinkedHashMap<>(), facts, null);
         run.watch = watch;
         run.back = back;
         run.then = () -> { back.accept(null); return null; };
@@ -266,18 +313,25 @@ public final class GatherRun {
         return plan.cannot().isEmpty() ? null : "can't get " + plan.cannot();
     }
 
-    /** The registered supply containers the survey did not open: their contents as far as this client knows them. */
-    static void addSupplies(Minecraft mc, Storage st) {
+    /** The registered supply containers the survey did not open: their contents as far as this client knows them. {@code feeds}: which of them
+     *  the build itself can fetch from; the run takes what it needs out of the others and carries it to the site. */
+    static void addSupplies(Minecraft mc, Storage st, java.util.function.Predicate<BlockPos> feeds) {
         List<BlockPos> listed = mcbc.McbcPort.supplies();
-        // (a survey is used again for 5 minutes) what is off the supply list by now covers nothing of the goal
-        for (Storage.Box b : st.boxes) if (b.supply && listed.stream().noneMatch(b::at)) b.supply = b.depot = false;
+        // (the bot's own chest of another site, beyond what the survey looks at: nothing is fetched from that far)
+        listed.removeIf(p -> mcbc.SupplyBook.isOwn(p) && p.distSqr(st.center) > (double) st.radius * st.radius);
+        // (a survey is used again for 5 minutes) what is off the supply list by now covers nothing of the goal, and is left alone
+        for (Storage.Box b : st.boxes) if (listed.stream().noneMatch(b::at)) {
+            if (b.supply) b.supply = b.depot = false;
+            if (b.named && !b.natural) b.given = b.named = Storage.takeAll();
+        }
         st.boxes.removeIf(b -> !b.supply && b.pos.distSqr(st.center) > (double) st.radius * st.radius);
         for (BlockPos p : listed) {
             Storage.Box b = st.box(p);
             mcbc.SupplyStock.Seen last = mcbc.SupplyStock.lastSeen(p);
             Map<Item, Integer> seen = last == null ? null : last.plain();
             if (b != null) {
-                b.supply = true;
+                b.given = b.named = true;
+                b.supply = feeds.test(p);
                 if (b.read && last != null && last.atMs() > b.atMs) { b.set(seen); b.atMs = last.atMs(); }   // (opened again since, by the player or the builder)
                 // (added here when the plan was shown, not known then: the client may have seen into it since. One the survey gave up on stays out)
                 else if (!b.read && last != null && NOT_YET.equals(b.skipped)) { b.set(seen); b.read = true; b.skipped = null; b.atMs = last.atMs(); }
@@ -286,12 +340,16 @@ public final class GatherRun {
             String kind = Storage.kind(mc.level.getBlockState(p));
             if (kind == null) continue;
             b = new Storage.Box(p, mcbc.McbcPort.otherHalf(p), kind);
-            b.supply = true;
-            if (seen != null) { b.items.putAll(seen); b.read = true; }
+            b.named = true;
+            b.supply = feeds.test(p);
+            if (!b.supply) b.skipped = "the build can't fetch from it there, and it is outside the " + st.radius + " blocks looked at";
+            else if (seen != null) { b.items.putAll(seen); b.read = true; }
             else b.skipped = NOT_YET;
             st.boxes.add(b);
         }
     }
+
+    static void addSupplies(Minecraft mc, Storage st) { addSupplies(mc, st, p -> true); }
 
     /**
      * The survey (the first /mcbc gather with the base on): walks to every container within {@code radius} and opens
@@ -309,7 +367,7 @@ public final class GatherRun {
         run.saved = GatherBaritone.Saved.apply(List.of());
         GatherBaritone.rules(false, false);
         BaseGuard.set(new BaseGuard(0, 0, -1, -1, true, null, null));
-        run.rememberHeldKeys(mc);
+        run.ownerKeys.remember(mc);
         run.action = run.new SurveyAction();
         current = run;
         Storage.last = st;
@@ -399,17 +457,20 @@ public final class GatherRun {
     public void start(Minecraft mc) {
         GatherMine.context(schem, origin);
         current = this;
+        mcbc.Care.forget();
         OwnWalk.resetPlaced();
         OwnWalk.resetFlee();
         OwnWalk.footingFloors = Map.of();
-        startMs = System.currentTimeMillis();
+        OwnWalk.homeward = false;
+        if (startMs == 0 || tripBefore == null) startMs = System.currentTimeMillis();
         startGame = mcbc.GameTime.ms();
         mcbc.ClientRate.runStarts();
         mcbc.record.Recorder.gatherStart(mc, name, new int[] {origin.getX(), origin.getY(), origin.getZ()}, new int[] {schem.sx, schem.sy, schem.sz}, goal);
-        saved = GatherBaritone.Saved.apply(KEEP);
+        if (then == null && watch == null) bulk = Bulk.maybe(mc, this);   // (builds only: a kit or a nether run has no site to fill)
+        saved = GatherBaritone.Saved.apply(keep());
         if (watch != null) GatherBaritone.explore(false);   // (it would go looking past the leash)
         guardUp();
-        rememberHeldKeys(mc);
+        ownerKeys.remember(mc);
         Inventory inv = mc.player.getInventory();
         for (int i = 0; i < 36; i++) {
             ItemStack s = inv.getItem(i);
@@ -417,17 +478,28 @@ public final class GatherRun {
         }
         say("gathering for " + name + ": " + goalText() + (cannot.isEmpty() ? "" : "; can't get yet: " + cannotText())
             + (watch != null ? ". Any movement key or /mcbc stop ends it." : ". Press any movement key or Esc to pause; /mcbc stop ends it."));
+        // (before it goes, the list of what it will make or fetch the dangerous way; it does not wait for an answer)
+        if (then == null && watch == null) {
+            String special = mcb.gather.Special.text(ahead(mc).steps());
+            if (special != null) { say(special); note(special); }
+        }
     }
 
     /** The base guard for the run: nothing broken in the base, nothing placed there but beside the build box. */
     private void guardUp() {
-        if (storage == null) return;
+        if (storage == null) {   // (no base, but named farms: a guard of their boxes alone)
+            if (!FarmStore.here().isEmpty()) BaseGuard.set(new BaseGuard(0, 0, -1, -1, false, null, null));
+            return;
+        }
         storage.setBase(mcbc.GatherConfig.baseMargin);
         chests = storage.chestGuard();
         noteZoneBlocks(Minecraft.getInstance());
         if (chests.zoneCount() > 0) McbcMod.event("chest guard: " + chests.zoneCount() + " container(s) not reached and built round: nothing built is broken and nothing put down within "
             + mcb.gather.ChestGuard.SIDE + " of each, " + mcb.gather.ChestGuard.BELOW + " below to " + mcb.gather.ChestGuard.ABOVE + " above");
-        if (!storage.hasBase && chests.isEmpty()) return;
+        if (!storage.hasBase && chests.isEmpty()) {
+            if (!FarmStore.here().isEmpty()) BaseGuard.set(new BaseGuard(0, 0, -1, -1, false, null, null));
+            return;
+        }
         BlockPos a = origin.offset(-3, -4, -3), b = origin.offset(schem.sx + 2, schem.sy + 3, schem.sz + 2);
         boolean base = storage.hasBase;
         BaseGuard g = new BaseGuard(base ? storage.x0 : 0, base ? storage.z0 : 0, base ? storage.x1 : -1, base ? storage.z1 : -1, false, a, b);
@@ -479,10 +551,76 @@ public final class GatherRun {
         return sb.toString();
     }
 
-    Plan plan(Minecraft mc) { return planner(mc).apply(goal); }
+    Plan plan(Minecraft mc) {
+        Plan arm = armFirst(mc);
+        return arm != null ? arm : ownPlan(mc, stationsNear(mc), seen(mc));
+    }
+
+    /** The run's own planner: all it knows, less what a hunt gave up on. */
+    Planner ownPlanner() { return base(); }
+
+    /** The plan for the goal, without a first weapon. */
+    Plan ownPlan(Minecraft mc, Set<String> near, Set<String> seen) {
+        Plan p = planner(mc, ownPlanner(), Set.of(), near, seen).apply(goal);
+        if (!concrete || startMs == 0 || restocking) return p;   // (before the start the list of what can't be had is made for all items alike, see prepare)
+        boolean dropped = false;
+        for (var e : p.cannot().entrySet())
+            if (mcb.gather.Concrete.isConcrete(e.getKey()) && goal.containsKey(e.getKey())) { giveUpColour(e.getKey(), e.getValue()); dropped = true; }
+        return dropped ? planner(mc, ownPlanner(), Set.of(), near, seen).apply(goal) : p;
+    }
+
+    /** (concrete) This colour is not gathered and not built: said, and the run goes on with the rest. */
+    private void giveUpColour(String item, String why) {
+        Integer n = goal.remove(item);
+        if (n == null) return;
+        cannot.remove(item);
+        gaps.items().merge(GameFacts.item(item), n, Integer::sum);
+        gaps.why().putIfAbsent(GameFacts.item(item), why);
+        String m = n + " " + item + " (" + why + ")";
+        leftOut = leftOut == null ? m : leftOut + "; " + m;
+        note("  left out: " + m);
+        say("leaving out " + m + "; going on with the rest");
+    }
+
+    /** What a bot with nothing makes first where mobs are: with bare hands a zombie takes 20 strikes, with this 5. */
+    static final String FIRST_WEAPON = "wooden_sword";
+    private boolean armSaid, noArms, bareGoal;
+    /** (recovery rules) Rounds and failed steps for it so far, and whether the step now is one: past either count the run goes on without. */
+    private int armRounds, armFails;
+    private boolean arming;
+    static final int ARM_ROUNDS = 20, ARM_FAILS = 3;
+
+    private void giveUpArms(String why) {
+        noArms = true;
+        note("  no first weapon: " + why + "; going on without");
+    }
+
+    /** What is carried, with what bulk gathering has put into its caches. */
+    Map<String, Integer> haveWithCaches(Minecraft mc) {
+        Map<String, Integer> have = carried(mc.player);
+        if (bulk == null) return have;
+        have = new HashMap<>(have);
+        for (var e : bulk.cached().entrySet()) have.merge(e.getKey(), e.getValue(), Integer::sum);
+        return have;
+    }
+
+    /** The plan for a first weapon, or null: one is carried (a sword or an axe), no mobs (peaceful), not a survival launch, or it can't be made. */
+    private Plan armFirst(Minecraft mc) {
+        if (!mcbc.Care.on() || noArms || depotGoal != null || restocking || mc.level.getDifficulty() == net.minecraft.world.Difficulty.PEACEFUL) return null;
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = mc.player.getInventory().getItem(i);
+            if (s.is(net.minecraft.tags.ItemTags.SWORDS) || s.is(net.minecraft.tags.ItemTags.AXES)) { armRounds = armFails = 0; return null; }
+        }
+        bareGoal = true;
+        Plan p = planner(mc).apply(new LinkedHashMap<>(Map.of(FIRST_WEAPON, 1)));
+        bareGoal = false;
+        if (p.done() || !p.cannot().isEmpty()) { noArms = true; note("  no first weapon to be had: " + p.cannot()); return null; }
+        if (!armSaid) { armSaid = true; note("  a " + FIRST_WEAPON + " first (mobs, and no weapon carried)"); }
+        return p;
+    }
 
     /** The plan for a goal with what is carried, stored and near now (looked up once: finding out what can't be had asks for many). */
-    java.util.function.Function<Map<String, Integer>, Plan> planner(Minecraft mc) { return planner(mc, facts.planner, Set.of(), stationsNear(mc), seen(mc)); }
+    java.util.function.Function<Map<String, Integer>, Plan> planner(Minecraft mc) { return planner(mc, ownPlanner(), Set.of(), stationsNear(mc), seen(mc)); }
 
     /** With another planner (one that knows less), and without what storage has of {@code notStored}. */
     Plan plan(Minecraft mc, Planner planner, Set<String> notStored) {
@@ -499,10 +637,35 @@ public final class GatherRun {
     Plan plan(Minecraft mc, Planner planner, Set<String> notStored, Set<String> near, Set<String> seen) { return planner(mc, planner, notStored, near, seen).apply(goal); }
 
     private java.util.function.Function<Map<String, Integer>, Plan> planner(Minecraft mc, Planner planner, Set<String> notStored, Set<String> near, Set<String> seen) {
-        Map<String, Integer> have = carried(mc.player);
+        Map<String, Integer> have = SilkTool.apart(mc.player, carried(mc.player), goal.keySet());
+        if (facts.planner.digSpeeds != null) {   // (the recovery rules' planners know less of the ways, but the same of the tools)
+            planner.digSpeeds = facts.planner.digSpeeds;
+            planner.spareTools = facts.planner.spareTools;
+            planner.usesLeft = usesLeft(mc.player);
+        }
+        shareSmelts(mc, planner);
         Storage.Held h = storage == null ? null : storage.held();
         Map<String, Integer> supply = h == null ? null : less(h.supplyHas(), notStored), all = h == null ? null : less(h.all(), notStored);
-        return g -> mcb.gather.StockPlan.plan(planner, depotGoal, () -> then != null ? g : withTemp(mc, g, have, seen), have, supply, all, near, seen);
+        return g -> {
+            // (bulk: a load of the goal, less what is cached; null once it carries. The build's own goal only, not the parts asked about, nor a fetch for a paused build)
+            if (bulk != null && depotGoal == null && !restocking && g == goal && (planner == facts.planner || planner == facts.netherPlanner || planner == huntless)) {
+                Plan p = bulk.plan(mc, have, near, seen);
+                if (p != null && (!p.cannot().containsKey("chest") || goal.containsKey("chest"))) return p;
+                if (p != null) { note("no chest to be had for caches (" + p.cannot().get("chest") + "): no bulk gathering"); bulk = null; storage.cachesClosed = false; }
+            }
+            return mcb.gather.StockPlan.plan(planner, depotGoal, () -> then != null || bareGoal ? g : withTemp(mc, g, have, seen), have, supply, all, near, seen);
+        };
+    }
+
+    /** How far a smelt of this plan may be split. In the base one furnace only: more would be left standing there. */
+    void shareSmelts(Minecraft mc, Planner planner) {
+        boolean base = storage != null && storage.inBase(mc.player.getX(), mc.player.getY(), mc.player.getZ(), 2);
+        planner.maxFurnaces = base ? 1 : furnaces;
+        planner.furnacesNear = 0;
+        if (planner.maxFurnaces <= 1) return;
+        java.util.Set<BlockPos> found = new java.util.HashSet<>();
+        for (BlockPos q; found.size() < planner.maxFurnaces && (q = findStation(mc, Blocks.FURNACE, STATION_R, found)) != null; ) found.add(q);
+        planner.furnacesNear = found.size();
     }
 
     private static Map<String, Integer> less(Map<String, Integer> m, Set<String> not) {
@@ -513,6 +676,9 @@ public final class GatherRun {
     }
 
     mcb.gather.TempBlocks temp;
+
+    /** The planner without what a hunt gave up on ({@link Planner#without}); null while there is none. */
+    private Planner huntless;
 
     /** The goal with its temporary blocks of the kind that is cheapest now ({@link mcb.gather.TempBlocks#goal}). */
     Map<String, Integer> withTemp(Minecraft mc, Map<String, Integer> have, Set<String> seen) { return withTemp(mc, goal, have, seen); }
@@ -531,7 +697,7 @@ public final class GatherRun {
     /** For the reports: the build's plan with the stations at hand and everything in sight. It chooses no temporary blocks (that choice sticks). */
     Plan ahead(Minecraft mc) {
         Storage.Held h = storage == null ? null : storage.held();
-        return mcb.gather.StockPlan.plan(facts.planner, null, () -> planned == null ? goal : planned, carried(mc.player), h == null ? null : h.supplyHas(), h == null ? null : h.all(),
+        return mcb.gather.StockPlan.plan(base(), null, () -> planned == null ? goal : planned, SilkTool.apart(mc.player, haveWithCaches(mc), goal.keySet()), h == null ? null : h.supplyHas(), h == null ? null : h.all(),
             Set.of(Planner.TABLE, Planner.FURNACE), null);
     }
 
@@ -559,10 +725,13 @@ public final class GatherRun {
         for (int i = 0; i < rest.size(); i++) {
             Step s = rest.get(i);
             if (s instanceof Step.Gather g) gather.merge(g.label(), g.count(), Integer::sum);
+            else if (s instanceof Step.Hunt h) gather.merge(h.item(), h.count(), Integer::sum);
             else if (s instanceof Step.Craft c) { if (i == 0 || !c.recipe().equals(folded)) make.merge(c.recipe().output(), c.times() * c.recipe().count(), Integer::sum); }
             else if (s instanceof Step.Smelt sm) make.merge(sm.recipe().output(), sm.times(), Integer::sum);
             else if (s instanceof Step.Fill f) make.merge(f.item(), f.count(), Integer::sum);
             else if (s instanceof Step.Obsidian o) make.merge(Planner.OBSIDIAN, o.count(), Integer::sum);
+            else if (s instanceof Step.Harden h) make.merge(h.recipe().output(), h.times(), Integer::sum);
+            else if (s instanceof Step.Strip sp) make.merge(sp.recipe().output(), sp.count(), Integer::sum);
         }
         List<String> out = new ArrayList<>();
         for (var e : gather.entrySet()) out.add("gather " + e.getValue() + " " + e.getKey());
@@ -616,6 +785,16 @@ public final class GatherRun {
         return out;
     }
 
+    /** How many blocks the carried tools still break, per kind. */
+    static Map<String, Integer> usesLeft(LocalPlayer p) {
+        Map<String, Integer> out = new HashMap<>();
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = p.getInventory().getItem(i);
+            if (s.isDamageableItem()) out.merge(GameFacts.id(s.getItem()), GameFacts.uses(s), Integer::sum);
+        }
+        return out;
+    }
+
     static int count(LocalPlayer p, Item item) {
         int n = 0;
         Inventory inv = p.getInventory();
@@ -632,9 +811,11 @@ public final class GatherRun {
         BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
         Map<Block, String> ids = new HashMap<>();
         for (String w : wanted) { Block b = GameFacts.block(w); if (b != null) ids.put(b, w); }
+        List<mcb.gather.Farm> farms = FarmStore.kept();
         for (int dy = -16; dy <= 24; dy += 1) for (int dx = -32; dx <= 32; dx += 2) for (int dz = -32; dz <= 32; dz += 2) {
             q.set(p.getX() + dx, p.getY() + dy, p.getZ() + dz);
             if (storage != null && storage.inBase(q.getX(), q.getZ(), 0) || chestNear(q)) continue;
+            if (mcb.gather.Farm.at(farms, q.getX(), q.getY(), q.getZ()) != null) continue;
             String id = ids.get(mc.level.getBlockState(q).getBlock());
             if (id != null) out.add(id);
         }
@@ -645,6 +826,8 @@ public final class GatherRun {
 
     /** Every client tick (Driver.preTick). */
     public static void tick(Minecraft mc) {
+        ConcreteAction.cleanupTick(mc);   // (a concrete block left by a stop or a pause)
+        StripYard.tick(mc);   // (also when paused or stopped: no block put down for stripping stays)
         GatherRun r = current;
         if (r == null) return;
         try {
@@ -660,8 +843,9 @@ public final class GatherRun {
         String set = System.getenv(name);
         return set == null ? System.getenv("MCB_STOCK") == null : !"off".equals(set);
     }
-    private static final boolean STRIP_TRAP = mcb.bot.Sw.env("MCB_STRIPTRAP") != null, DIRT_ONCE = onUnlessOff("MCB_DIRTONCE"),
-        SUPPLY_AGAIN = onUnlessOff("MCB_SUPPLYAGAIN"), CHEST_ONCE = mcb.bot.Sw.env("MCB_CHESTONCE") != null;
+    private static final boolean STRIP_TRAP = onUnlessOff("MCB_STRIPTRAP"), DIRT_ONCE = onUnlessOff("MCB_DIRTONCE"),
+        SUPPLY_AGAIN = onUnlessOff("MCB_SUPPLYAGAIN"), CHEST_ONCE = mcb.bot.Sw.env("MCB_CHESTONCE") != null,
+        SAND_COLUMN = onUnlessOff("MCB_SANDCOL");
     private BlockPos stillAt;
     private int stillFor;
     private boolean stripFree;
@@ -673,7 +857,28 @@ public final class GatherRun {
         BlockPos p = mc.player.blockPosition();
         if (stillAt == null || p.distManhattan(stillAt) > 1) { stillAt = p.immutable(); stillFor = 0; } else stillFor++;
         if (storage.inBase(mc.player.getX(), mc.player.getY(), mc.player.getZ(), 0)) return stripFree = false;
-        return stripFree |= stillFor >= 100;
+        if (stripFree) return true;
+        // and really shut in: on open ground the walk finds another way later, digging into the cliff before it made it worse
+        return stripFree = stillFor >= 100 && stillFor % 20 == 0 && mcb.gather.Pit.shutIn(new mcb.gather.Pit.World() {
+            @Override public boolean open(int x, int y, int z) { BlockPos q = new BlockPos(x, y, z); return mc.level.getBlockState(q).getCollisionShape(mc.level, q).isEmpty(); }
+            @Override public boolean water(int x, int y, int z) { return mc.level.getFluidState(new BlockPos(x, y, z)).is(net.minecraft.tags.FluidTags.WATER); }
+        }, p.getX(), p.getY(), p.getZ());
+    }
+
+    private int shutFor;
+    private boolean saidShut;
+
+    /** Buried inside the base: nothing may be broken there, so a cave-in held the bot until lava came (seen). On the
+     *  way out or home, shut in for 2 s: the natural blocks round the pocket may be broken, nothing else. */
+    private boolean shutIn(Minecraft mc, boolean inBase) {
+        BaseGuard guard = BaseGuard.active();
+        java.util.Set<BlockPos> dig = inBase && action.wayOut() ? ShutIn.blocksToDig(mc.level, mc.player.blockPosition()) : java.util.Set.of();
+        shutFor = dig.isEmpty() ? 0 : shutFor + 1;
+        if (shutFor < 40) dig = java.util.Set.of();
+        if (guard != null) guard.dugOut = dig;
+        if (dig.isEmpty()) return false;
+        if (!saidShut) { saidShut = true; note("  shut in inside the base: digging out through the natural blocks round it"); }
+        return true;
     }
 
     /** While the walk back climbs, blocks may go down further below the box than otherwise. */
@@ -695,7 +900,7 @@ public final class GatherRun {
             return;
         }
         // the build no longer waits for the items: the player resumed or stopped it, or the player died. The build is theirs again
-        if (restocking && mcbc.McbcPort.restockKey() == null) { standDown(mc); return; }
+        if (restocking && (comingBack ? mcbc.McbcPort.pauseReason() == null : mcbc.McbcPort.restockKey() == null)) { standDown(mc); return; }
         if (state == State.PAUSED) return;
         if (mc.player.isDeadOrDying()) {
             String cause = then == null ? "" : NetherRun.deathCause(mc);   // (a kit run names the cause; builds end as before)
@@ -703,31 +908,48 @@ public final class GatherRun {
             fail(mc, "the player died" + (then == null ? "" : cause == null ? " (cause not told)" : " (" + cause + ") at " + mc.player.blockPosition().toShortString()));
             return;
         }
-        String owner = ownerInput(mc);
+        String owner = ownerKeys.pressed(mc);
         if (owner == null && restocking && mouseTurned()) owner = "you turned the view";   // (it fetches for a build that was to wait for the player)
         if (owner != null) {
             if (state == State.SURVEY) { fail(mc, owner); return; }
-            if (watch != null && !owner.startsWith(SCREEN)) { stop(mc, owner); return; }   // (as every other part of a nether run)
+            if (watch != null && !owner.startsWith(OwnerKeys.SCREEN)) { stop(mc, owner); return; }   // (as every other part of a nether run)
             pause(mc, owner);
             return;
         }
+        if (!(action instanceof ObsidianAction ob && ob.atPool()) && escapeTick(mc)) return;
+        if (lavaTick(mc)) return;
+        if (careTick(mc)) return;
+        if (archerTick(mc)) return;
+        if (shelterDue(mc)) return;
         // (at a lava pool the obsidian step looks out for itself: fleeing 10 blocks at the sight of lava would never let it start)
         if (!(action instanceof ObsidianAction oa && oa.atPool()) && hazardTick(mc)) return;
         if (surface(mc)) return;
         String over = watch == null ? null : watch.home(mc);
         if (over != null) { fail(mc, over); return; }
+        if (action == null && state == State.RUNNING && huntDue(mc)) { action = new HuntAction(); note("  " + action + " (food " + mc.player.getFoodData().getFoodLevel() + ", nothing to eat carried)"); }
         if (action == null && state == State.SURVEY) action = new SurveyAction();   // (after walking away from lava or fire)
+        if (action == null && state == State.RUNNING && ConcreteAction.leftBehind(mc)) { action = new ConcreteAction(this, null); phase = action.toString(); }
         if (action == null) {
             // a container that opened late: with it open nothing gets onto the hotbar ("no crafting_table carried")
             // (the round starts a tick later: a close and the next clicks in one tick is nothing a player does)
             if (mc.player.containerMenu != mc.player.inventoryMenu) { if (lateMenus > 0 && Chests.isBoxMenu(mc.player.containerMenu)) lateMenus--; mc.player.closeContainer(); return; }
+            if (StripYard.standing(mc)) { action = new StripAction(this, null); phase = action.toString(); return; }
+            if (stillSmelting != null) { action = stillSmelting; stillSmelting = null; phase = action.toString(); note("  going on: emptying the furnaces filled before"); return; }
             rounds++;
             if (!recoverRead) { recoverRead = true; recover = Recover.of(this); }
             boolean rules = recover != null && recover.on();
             if (walkOn != null) { action = walkOn; recover.begin(mc, null); phase = action.toString(); return; }   // (a pause or lava came in between)
-            Plan plan = rules && depotGoal == null ? null : plan(mc);
+            if (rules) {
+                String no = recover.noFurther(mc);
+                if (no != null) { stopSay = "It " + no + "."; fail(mc, no); return; }
+            }
+            // (a first weapon is no part of the goal: the rules know nothing of it)
+            Plan arm = rules ? armFirst(mc) : null;
+            if (arm != null && ++armRounds > ARM_ROUNDS) { giveUpArms("not made in " + ARM_ROUNDS + " rounds"); arm = null; }
+            arming = arm != null;
+            Plan plan = arming ? arm : rules && depotGoal == null ? null : plan(mc);
             // (a chest for the site that can't be had: decided below, as without the rules)
-            if (rules && (plan == null || plan.cannot().isEmpty())) {
+            if (rules && !arming && (plan == null || plan.cannot().isEmpty())) {
                 var move = recover.next(mc);
                 if (move.stop() && dropDepot("no chest for the build site")) return;
                 boolean end = move.stop() && !lost(move.plan()).isEmpty();   // (else a supply container it could not open has the rest: it goes home and builds)
@@ -740,7 +962,10 @@ public final class GatherRun {
             }
             if (recover != null) recover.round(mc, plan);
             scaffoldRule(mc, plan);
-            if (plan.done()) {
+            if (bulk != null) action = bulk.before(mc, plan);
+            if (action != null) {
+                if (action == Bulk.REPLAN) action = null;
+            } else if (plan.done()) {
                 if (depotGoal != null) {
                     if (!plan.cannot().isEmpty()) { note("no chest for the build site (" + plan.cannot() + "); carrying loads instead"); depotGoal = null; noDepot = true; return; }
                     action = new PlaceDepot();
@@ -769,28 +994,40 @@ public final class GatherRun {
             } else {
                 Step s = plan.first();
                 steps++;
+                lastStep = s;
                 note("round " + rounds + ": " + s + (s instanceof Step.Take ? " (takes " + plan.take() + ")" : ""));
                 if (rounds == 1) note("  plan: " + plan.steps());
                 if (watch != null && !(s instanceof Step.Gather)) { fail(mc, "no " + s + " in the Nether"); return; }   // (a pickaxe out of crimson planks, say)
-                if (s instanceof Step.Take) action = haul(mc, plan);
+                boolean toSite = DEPOT_GATHER && bulk == null;   // (bulk gathering carries its loads itself)
+                if (toSite && chestsForGathered(mc)) return;
+                if (toSite) { inputs.clear(); inputs.putAll(inputsOf(plan.steps())); }
+                if (!(s instanceof Step.Take) && toSite && bagFull(mc, 3)) action = deposit(mc);
+                else if (s instanceof Step.Take) action = haul(mc, plan);
                 else if (hauled && !wentToSite && mc.player.blockPosition().distSqr(home) > 40 * 40) action = new WalkToSite();
                 else if (s instanceof Step.Gather g) action = new GatherAction(g);
-                else if (s instanceof Step.Craft c) action = new CraftAction(c);
-                else if (s instanceof Step.Smelt sm) action = new SmeltAction(sm);
+                else if (s instanceof Step.Hunt h) action = new ShearAction(this, h);
+                else if (s instanceof Step.Craft c) action = c.recipe().station() == Recipe.Station.CARVE ? new CarveAction(c) : new CraftAction(c);
+                else if (s instanceof Step.Smelt sm) action = sm.loads().size() > 1 ? new BatchSmeltAction(sm) : new SmeltAction(sm);
                 else if (s instanceof Step.Fill f) action = new FillAction(f);
                 else if (s instanceof Step.Obsidian o) action = new ObsidianAction(o);
-                else if (s instanceof Step.Trip) { fail(mc, "not built yet: the client can't make a " + s); return; }   // (GameFacts gives the planner no nether, so none is planned)
+                else if (s instanceof Step.Strip sp) action = new StripAction(this, sp);
+                else if (s instanceof Step.Trip t) { setOff(mc, t); return; }
+                else if (s instanceof Step.Harden h) action = new ConcreteAction(this, h);
             }
             if (action == null) return;
             if (recover != null) recover.begin(mc, plan.done() || action instanceof WalkToSite ? null : plan.first());
             phase = action.toString();
         }
         // what Baritone may do here: nothing broken or placed in the base; nothing placed while carrying from storage
-        boolean inBase = storage != null && storage.inBase(mc.player.getX(), mc.player.getY(), mc.player.getZ(), 2);
+        // (a named farm counts like the base here: Baritone cannot be told to leave one area alone)
+        boolean inBase = storage != null && storage.inBase(mc.player.getX(), mc.player.getY(), mc.player.getZ(), 2)
+            || BaseGuard.farmNear(mc.player.blockPosition(), 2) != null;
         climbGuard();
         boolean strip = STRIP_TRAP && inBase && stuckInStrip(mc);
         if (!inBase) { stripFree = false; stillAt = null; }
-        GatherBaritone.rules(action.breakOk() && (!inBase || strip || action.breakInBase()),
+        BaseGuard.diggingOut = strip;   // (before the rules: they make the path anew)
+        boolean shut = shutIn(mc, inBase);
+        GatherBaritone.rules(action.breakOk() && (!inBase || strip || shut || action.breakInBase()),
             action.placeOk() && (!inBase || strip || (action.placeInBase() && inMargin(mc.player.blockPosition()))));
         scaffoldTick(mc);
         String r = action.tick(mc);
@@ -818,6 +1055,14 @@ public final class GatherRun {
         }
         // a step that failed: plan again (the inventory may have moved on); the same failure thrice ends the run
         note("  failed: " + r);
+        // a hunt that found nothing is not tried again: the item is given up, and the rest is still gathered
+        if (done instanceof ShearAction h && h.giveUp != null) {
+            huntless = ownPlanner().without(h.item(), h.giveUp);
+            if (recover != null) recover.gone(h.item(), h.giveUp);
+            note("  no more hunting for " + h.item() + ": on with the rest");
+            sameFailures = 0; lastFailure = null;
+            return;
+        }
         // (seen in a swamp: the grass is under water, Baritone does not mine it, by hand a few dirt in minutes, then
         // "Baritone found no grass_block to mine" thrice) a dirt round that fails: the temporary blocks are cobblestone
         // from now on (withTemp keeps it so); the next round plans for that instead
@@ -827,10 +1072,27 @@ public final class GatherRun {
             sameFailures = 0; lastFailure = null;
             return;
         }
+        if (done instanceof ConcreteAction c && c.noWater) {
+            for (String k : new ArrayList<>(goal.keySet())) if (mcb.gather.Concrete.isConcrete(k)) giveUpColour(k, r);
+            sameFailures = 0; lastFailure = null;
+            return;
+        }
         if (done instanceof HaulAction h && h.learnt) { sameFailures = 0; lastFailure = null; return; }   // (each container is found out once)
         if (r.equals(lastFailure)) sameFailures++;
         else { sameFailures = 1; lastFailure = r; }
+        if (concrete && !restocking && sameFailures >= 3) {
+            // (concrete) a step only some colours need (their flower not found): those colours are given up, not the run
+            List<String> blamed = done instanceof ConcreteAction ? goal.keySet().stream().filter(mcb.gather.Concrete::isConcrete).toList()
+                : done instanceof GatherAction ga ? mcb.gather.Concrete.blamed(facts.planner, goal, carried(mc.player), ga.g.item()) : List.of();
+            if (!blamed.isEmpty()) {
+                for (String k : blamed) giveUpColour(k, r);
+                sameFailures = 0; lastFailure = null;
+                return;
+            }
+        }
+        if (leaveLeavesOut(mc, done)) { sameFailures = 0; lastFailure = null; return; }
         if (fewerDirt(done instanceof GatherAction ga ? ga.g.item() : null, sameFailures)) return;
+        if (arming && recover != null && recover.on()) { if (++armFails >= ARM_FAILS) giveUpArms(r); return; }
         if (recover != null && recover.on() && !(done instanceof PlaceDepot)) { recoverFrom(mc, done, r); return; }
         if (sameFailures < 3) return;
         if (recover == null || !recover.on() || !dropDepot(r)) fail(mc, r);
@@ -950,6 +1212,437 @@ public final class GatherRun {
         @Override public String toString() { return from == null ? "going home to start afresh" : "trying another place"; }
     }
 
+    // ---- out of lava by our own keys (survival launch)
+    /** Water a burning player runs to: this far (blocks), if it lives that long (one health a second, 5 blocks a second). */
+    private static final int WATER_R = 24;
+    private boolean swimming;
+    private BlockPos toWater;
+    private int waterT, lavaOuts;
+
+    /** In lava: at once and by our own keys to the nearest bank ({@link mcb.gather.LavaWay}); Baritone makes no path that
+     *  starts in lava. Out of it and still burning: to water, if some is near enough. True while it does. */
+    private boolean lavaTick(Minecraft mc) {
+        if (!mcbc.Care.on()) return false;
+        LocalPlayer p = mc.player;
+        if (p.isInLava()) {
+            if (!swimming) {
+                swimming = true;
+                toWater = null;
+                lavaOuts++;
+                note("  in lava at " + p.blockPosition().toShortString() + " (health " + Math.round(p.getHealth()) + "): swimming out");
+                endCare();
+                if (action != null) action.stop(mc);
+                action = state == State.SURVEY ? new SurveyAction() : null;
+                GatherWalk.cancel();
+                phase = "swimming out of lava";
+            }
+            BlockPos at = p.blockPosition();
+            var way = mcb.gather.LavaWay.out((x, y, z) -> lavaCell(mc, x, y, z), at.getX(), at.getY(), at.getZ());
+            mc.options.keyJump.setDown(true);
+            if (way != null) {
+                // (the first cell while it is not reached; the bank itself once it is the next one)
+                int[] c = way.get(0);
+                p.setYRot((float) (Mth.atan2(c[2] + 0.5 - p.getZ(), c[0] + 0.5 - p.getX()) * Mth.RAD_TO_DEG) - 90f);
+                p.setXRot(0);
+            }
+            mc.options.keyUp.setDown(true);
+            return true;
+        }
+        if (swimming) {
+            // (a step onto the bank, not back in: the keys stay while it is in the air over the edge)
+            if (!p.onGround() && !p.isInWater()) return true;
+            swimming = false;
+            mc.options.keyUp.setDown(false); mc.options.keyJump.setDown(false);
+            note("  out of the lava at " + p.blockPosition().toShortString() + " (health " + Math.round(p.getHealth()) + (p.isOnFire() ? ", burning)" : ")"));
+            toWater = p.isOnFire() ? water(mc) : null;
+            waterT = 0;
+            if (toWater != null) { note("  to the water at " + toWater.toShortString()); phase = "running to water"; GatherBaritone.stand(toWater, false); }
+        }
+        if (toWater == null) return false;
+        if (p.isOnFire() && ++waterT < 20 * 12 && (waterT < 10 || GatherWalk.walking())) return true;
+        toWater = null;
+        GatherWalk.cancel();
+        return false;
+    }
+
+    private static int lavaCell(Minecraft mc, int x, int y, int z) {
+        BlockPos q = new BlockPos(x, y, z);
+        BlockState s = mc.level.getBlockState(q);
+        if (s.getFluidState().is(net.minecraft.tags.FluidTags.LAVA)) return mcb.gather.LavaWay.LAVA;
+        if (s.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) return mcb.gather.LavaWay.WATER;
+        return s.getCollisionShape(mc.level, q).isEmpty() ? mcb.gather.LavaWay.OPEN : mcb.gather.LavaWay.SOLID;
+    }
+
+    /** The nearest water with air over it a burning player can reach alive, or null. */
+    private static BlockPos water(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        BlockPos c = p.blockPosition(), best = null;
+        double far = Math.min(WATER_R, p.getHealth() * 4), bd = far * far;
+        BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
+        for (int dy = -6; dy <= 4; dy++) for (int dz = -WATER_R; dz <= WATER_R; dz++) for (int dx = -WATER_R; dx <= WATER_R; dx++) {
+            double d = dx * dx + 4 * dy * dy + dz * dz;
+            if (d >= bd) continue;
+            if (mc.level.getFluidState(q.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz)).is(net.minecraft.tags.FluidTags.WATER) && mc.level.getBlockState(q.move(0, 1, 0)).isAir()) { bd = d; best = q.below().immutable(); }
+        }
+        return best;
+    }
+
+    // ---- under fire (survival launch)
+    /** An archer follows and shoots to 16 blocks; the bot runs until it is this far off, for at most RUN_MAX ticks. */
+    static final int OUT_OF_BOW = 24, RUN_MAX = 20 * 12;
+    /** From this much armour on it does not run from an archer (an arrow takes about half in iron). */
+    static final int BOW_ARMOUR = 10;
+    private BlockPos archer;
+    private int runT;
+
+    /**
+     * Hit by an archer out of its reach, a bot with a weapon goes for it ({@link mcbc.Care#charge}); without one, and with little armour, it runs out of the bow's range, then goes on. On hard an arrow takes 6 and
+     * comes every 40 ticks: four of them. Waiting round the nearest corner was tried and is no good (1 of 6 passed): the archer walks up
+     * until it sees the bot again, from farther than a sword reaches. True while it runs.
+     */
+    private boolean archerTick(Minecraft mc) {
+        if (!mcbc.Care.on() || state != State.RUNNING) return false;
+        LocalPlayer p = mc.player;
+        if (archer == null) {
+            if (!p.onGround()) return false;
+            archer = mcbc.Care.archer(mc);
+            if (archer == null) return false;
+            if (mcbc.Care.charge(mc)) {
+                note("  under fire from " + archer.toShortString() + " (health " + Math.round(p.getHealth()) + "): going for it");
+                archer = null;
+                handOver(mc);
+                return true;
+            }
+            if (p.getArmorValue() >= BOW_ARMOUR) { archer = null; return false; }
+            if (action != null) action.stop(mc);
+            action = null;
+            holeAt = null;
+            GatherWalk.cancel();
+            GatherBaritone.rules(true, true);
+            GatherWalk.runAwayFrom(archer, OUT_OF_BOW);
+            runT = 0;
+            phase = "running from an archer";
+            note("  under fire from " + archer.toShortString() + " (health " + Math.round(p.getHealth()) + "): out of its range");
+            return true;
+        }
+        if (++runT < RUN_MAX && (runT < 10 || GatherWalk.walking())) return true;
+        GatherWalk.cancel();
+        note("  ran for " + runT + " ticks, " + Math.round(Math.sqrt(p.blockPosition().distSqr(archer))) + " blocks from where it stood (health " + Math.round(p.getHealth()) + ")");
+        archer = null;
+        return false;
+    }
+
+    // ---- shut in (survival launch)
+    /** Weak with mobs about: the bot digs in below this health and comes out above that; a hole that heals nothing for a minute is left. */
+    static final float WEAK = 10, STRONG = 18;
+    /** What to do at night, -Dmcbc.night: auto (the default) = fight on as long as the gear is sufficient for a horde ({@link mcb.gather.HordeGear},
+     *  asked anew all the time), else dig in until morning; hide = always dig in; on = never. A gathering bot should deal with
+     *  hostile mobs. only hide when current equipment is not sufficient to deal with hordes of mobs". */
+    static final int DAWN_WAIT = 1540;
+    private static final String NIGHT = System.getProperty("mcbc.night", "auto");
+    private long shelterAfter;
+    /** Where it digs in, while it walks there. */
+    private BlockPos holeAt;
+    private int holeT;
+
+    private static boolean hides(Minecraft mc) {
+        return night(mc) && ("hide".equals(NIGHT) || !"on".equals(NIGHT) && !mcbc.Care.sufficient(mc.player));
+    }
+    int shelters;
+
+    private static boolean night(Minecraft mc) {
+        long t = Math.floorMod(mc.level.getOverworldClockTime(), 24000L);
+        return mc.level.dimension() == net.minecraft.world.level.Level.OVERWORLD && t >= 12542 && t < 23460;
+    }
+
+    /** Whether waiting heals: from food 18 on, or with a meal in the pockets. (Without either it stood in its hole for a minute, came out, was
+     *  as weak as before and looked for the next one, which broke off its hunt every 5 s until the run ended:) */
+    private static boolean canHeal(LocalPlayer p) { return p.getFoodData().getFoodLevel() >= 18 || eatable(p) > 0; }
+
+    /** Begins to dig in when it is time to; true then (care has the player from the next tick on). */
+    private Action lidAction;
+    private int lidTries;
+
+    /**
+     * Night, on sand, nothing to close a hole with: four sand, one sandstone in the inventory's own grid, and then the usual hole. The sand
+     * lid falls in (advisers' idea: 3 of 90 desert nights lost; walls of sand, tried before, stopped the bot short of a better hole).
+     * True while it is under way.
+     */
+    private boolean makeLid(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        var under = mc.level.getBlockState(p.blockPosition().below());
+        boolean red = under.is(Blocks.RED_SAND);
+        if (lidTries >= 6 || !(red || under.is(Blocks.SAND)) || inMargin(p.blockPosition()) || mcbc.Care.hasLid()) return false;
+        String sand = red ? "red_sand" : "sand", stone = red ? "red_sandstone" : "sandstone";
+        int have = count(p, red ? Items.RED_SAND : Items.SAND);
+        if (action != null) action.stop(mc);
+        GatherWalk.cancel();
+        lidTries++;   // (the gathering too: one that ends without sand began again for ever)
+        if (have < 4) action = new GatherAction(new Step.Gather(sand, 4 - have, new mcb.gather.Source(sand, List.of(sand), List.of(), 1.2)));
+        else {
+            List<List<String>> four = java.util.Collections.nCopies(4, List.of(sand));
+            action = new CraftAction(new Step.Craft(mcb.gather.Recipe.craft("minecraft:" + stone, true, stone, 1, four), 1, Map.of(sand, 4)));
+        }
+        lidAction = action;
+        phase = action.toString();
+        note("  a lid for the shelter: " + action);
+        return true;
+    }
+
+    private boolean shelterDue(Minecraft mc) {
+        if (lidAction != null) { if (action == lidAction) return false; lidAction = null; shelterAfter = 0; }
+        if (holeAt != null && mcbc.Care.on() && state == State.RUNNING) return walkToHole(mc);
+        if (!mcbc.Care.on() || state != State.RUNNING || mc.level.getGameTime() < shelterAfter || mc.level.getDifficulty() == net.minecraft.world.Difficulty.PEACEFUL) return false;
+        LocalPlayer p = mc.player;
+        if (!night(mc)) lidTries = 0;
+        boolean hide = hides(mc), weak = p.getHealth() <= WEAK && mcbc.Care.mobs(mc, 24) > 0 && canHeal(p);
+        if (!(hide || weak) || !p.onGround() || p.isInWater()) return false;
+        // (a hole takes 60 ticks, a zombie makes 6 blocks in that time and strikes down into it: stone sword, horde z2s1, dug in at health 9.8
+        // with two zombies near and died in the pit with one strike of its own)
+        if (mcbc.Care.mobs(mc, HOLE_CLEAR) > 0) return weak && runFromMobs(mc);
+        shelterAfter = mc.level.getGameTime() + 20;   // (where there is no place for a hole: looked at again in a second, on the way)
+        BlockPos c = p.blockPosition(), h = mcbc.Care.hole(mc);
+        if (h == null && hide && makeLid(mc)) return false;
+        if (h == null || storage != null && storage.inBase(h.getX(), h.getY(), h.getZ(), 2) || inMargin(h)) return false;   // (no holes in the base or beside the build)
+        if (!h.equals(c)) {
+            if (action != null) action.stop(mc);
+            action = null;
+            GatherWalk.cancel();
+            holeAt = h;
+            holeT = 0;
+            phase = "looking for shelter";
+            GatherBaritone.rules(true, true);   // (outside the base: also up out of a pit or its last hole)
+            GatherBaritone.stand(h, false);
+            return true;
+        }
+        return digIn(mc, weak);
+    }
+
+    /** On the way to the place for the hole; a few seconds, else it is looked for again. */
+    private boolean walkToHole(Minecraft mc) {
+        boolean there = mc.player.blockPosition().equals(holeAt) && mc.player.onGround();
+        if (!there && ++holeT < 20 * 8 && (holeT < 10 || GatherWalk.walking())) return true;
+        GatherWalk.cancel();
+        holeAt = null;
+        shelterAfter = mc.level.getGameTime() + (there ? 0 : 20 * 5);
+        return there && mcbc.Care.mobs(mc, HOLE_CLEAR) == 0 && digIn(mc, mc.player.getHealth() <= WEAK);
+    }
+
+    /** No mob this near when it begins to dig; and how far it runs from them first when it is weak. */
+    static final int HOLE_CLEAR = 10, RUN_CLEAR = 20;
+
+    /** Weak with mobs near: away from the nearest first (twice as fast as a zombie), the hole comes after. As {@link #archerTick} runs. */
+    private boolean runFromMobs(Minecraft mc) {
+        BlockPos from = mcbc.Care.nearest(mc, HOLE_CLEAR);
+        if (from == null) return false;
+        if (action != null) action.stop(mc);
+        action = null;
+        GatherWalk.cancel();
+        GatherBaritone.rules(true, true);
+        GatherWalk.runAwayFrom(from, RUN_CLEAR);
+        archer = from;   // (the same run: archerTick goes on with it)
+        runT = 0;
+        phase = "running from mobs";
+        note("  weak (health " + Math.round(mc.player.getHealth()) + ") with mobs near: away from them first");
+        return true;
+    }
+
+    private boolean digIn(Minecraft mc, boolean weak) {
+        LocalPlayer p = mc.player;
+        BlockPos c = p.blockPosition();
+        float[] best = {p.getHealth()};
+        long[] gain = {mc.level.getGameTime()};
+        if (!mcbc.Care.shutIn(() -> {
+            float h = p.getHealth();
+            long now = mc.level.getGameTime();
+            if (h > best[0]) { best[0] = h; gain[0] = now; }
+            // (and a while past dawn: whoever comes up meets the night's mobs; 1,200 simulated nights, deaths 168 -> 133; 2,400 nights, opening at 25,000: 335 -> 238)
+            if (hides(mc) || Math.floorMod(mc.level.getOverworldClockTime() - 23460, 24000L) < DAWN_WAIT) return false;
+            return h >= STRONG || now - gain[0] > 20 * 60;
+        })) return false;
+        handOver(mc);
+        shelters++;
+        shelterAfter = mc.level.getGameTime() + 20 * 5;
+        note("  shutting itself in at " + c.toShortString() + " (" + (weak ? "health " + Math.round(p.getHealth()) + ", mobs about" : "night") + ")");
+        phase = "shut in until " + (hides(mc) ? "morning" : "healed");
+        return true;
+    }
+
+    // ---- something to eat (survival launch)
+    /** Food at or below this with nothing to eat carried: the bot hunts; and how long it leaves it after it found none (ticks). */
+    static final int HUNT_AT = 14, HUNT_AGAIN = 20 * 180;
+    private long huntAfter;
+    private boolean huntSaid;
+
+    private boolean huntDue(Minecraft mc) {
+        if (!mcbc.Care.on() || mc.player.getFoodData().getFoodLevel() > HUNT_AT || mc.level.getGameTime() < huntAfter || eatable(mc.player) > 0) return false;
+        if (prey(mc) != null) return true;
+        huntAfter = mc.level.getGameTime() + 20 * 10;   // (the look goes over every entity: not on every round)
+        if (!huntSaid && mc.player.getFoodData().getFoodLevel() <= mcbc.Config.minFood) { huntSaid = true; say("hungry (food " + mc.player.getFoodData().getFoodLevel() + "): nothing to eat carried and no cow, pig or sheep in sight; going on"); }
+        return false;
+    }
+
+    private static int eatable(LocalPlayer p) {
+        int n = 0;
+        for (int i = 0; i < 36; i++) { ItemStack s = p.getInventory().getItem(i); if (mcbc.Care.food(s.getItem())) n += s.getCount(); }
+        return n;
+    }
+
+    /** The nearest grown cow, pig or sheep within 48 blocks, outside the base (its animals are the player's), or null. */
+    private net.minecraft.world.entity.LivingEntity prey(Minecraft mc) {
+        net.minecraft.world.entity.LivingEntity best = null;
+        double bd = 48 * 48;
+        for (var e : mc.level.entitiesForRendering()) {
+            if (!(e instanceof net.minecraft.world.entity.animal.Animal a) || !a.isAlive() || a.isBaby() || a.hasCustomName() || a.isLeashed()) continue;
+            String k = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(a.getType()).getPath();
+            if (!k.equals("cow") && !k.equals("pig") && !k.equals("sheep") && !k.equals("mooshroom")) continue;
+            if (storage != null && storage.inBase(a.getX(), a.getY(), a.getZ(), 2)) continue;
+            double d = a.distanceToSqr(mc.player);
+            if (d < bd && Math.abs(a.getY() - mc.player.getY()) < 12) { bd = d; best = a; }
+        }
+        return best;
+    }
+
+    /** Walks to an animal, strikes it down ({@link mcbc.Care#hunt}) and picks up its meat, until there are a few pieces. Never the reason a run ends. */
+    private final class HuntAction extends Action {
+        static final int ENOUGH = 4, MAX = 20 * 120;
+        private net.minecraft.world.entity.LivingEntity a;
+        private BlockPos to, fell;
+        private int pickT, walkT;
+
+        @Override public String toString() { return "hunting for food"; }
+
+        @Override String tick(Minecraft mc) {
+            if (++t > MAX) return done("not caught in " + MAX / 20 + " s");
+            if (fell != null) {   // what it dropped
+                if (pickT++ == 0) GatherWalk.walkNear(fell, 0);
+                if (pickT < 60 && (pickT < 5 || GatherWalk.walking() || pickT < 20)) return null;
+                GatherWalk.cancel();
+                fell = null;
+                if (eatable(mc.player) >= ENOUGH || eatable(mc.player) > 0 && mc.player.getFoodData().getFoodLevel() >= 18) return done(null);
+            }
+            if (a != null && !a.isAlive()) { fell = a.blockPosition(); a = null; to = null; pickT = 0; mcbc.Care.hunt(-1); return null; }
+            if (a == null && mc.player.getFoodData().getFoodLevel() >= 18) return done(null);   // (what it struck down is eaten already)
+            if (a == null || a.isRemoved()) {
+                a = prey(mc);
+                if (a == null) return done(eatable(mc.player) > 0 ? null : "no more animals near");
+                mcbc.Care.hunt(a.getId());
+                to = null;
+            }
+            // (the fight itself starts by its own rule, as soon as the animal is in reach)
+            BlockPos at = a.blockPosition();
+            if (to == null || at.distSqr(to) > 4 || !GatherWalk.walking() && ++walkT % 20 == 0) { to = at; GatherWalk.walkNear(at, 1); }
+            return null;
+        }
+
+        private String done(String why) {
+            mcbc.Care.hunt(-1);
+            huntAfter = mc().level.getGameTime() + (why == null ? 0 : HUNT_AGAIN);
+            note("  hunted: " + eatable(mc().player) + " to eat" + (why == null ? "" : " (" + why + ")"));
+            return OK;
+        }
+        private Minecraft mc() { return Minecraft.getInstance(); }
+
+        @Override void stop(Minecraft mc) { mcbc.Care.hunt(-1); GatherWalk.cancel(); }
+        @Override void letGo(Minecraft mc) { }
+    }
+
+    private void endLava(Minecraft mc) {
+        if (swimming) { mc.options.keyUp.setDown(false); mc.options.keyJump.setDown(false); }
+        swimming = false;
+        toWater = null;
+        holeAt = null;
+        archer = null;
+    }
+
+    /** A mob in reach or a meal due ({@link mcbc.Care}, survival launch only): Baritone stands still, the builder's own
+     *  fight and meal have the player, then the step goes on where it was. True while they do. */
+    private boolean careTick(Minecraft mc) {
+        if (!mcbc.Care.on()) return false;
+        LocalPlayer p = mc.player;
+        boolean was = mcbc.Care.busy();
+        // a menu of the step's own is open (furnace, table, chest) and mobs are upon it: shut it, the fight comes first. With it open care saw
+        // nothing to do: at a furnace a bot in full netherite took 34 blows in 411 ticks without a strike and died (horde/busy furnace-netherite)
+        if (!was && p.containerMenu != p.inventoryMenu && mc.gui.screen() instanceof AbstractContainerScreen && mcbc.Care.mobs(mc, 4.5) > 0 && mcbc.Care.menuInTheWay(mc)) {
+            note("  mobs at an open menu: shutting it");
+            if (action != null) { action.letGo(mc); action.stop(mc); action = state == State.SURVEY ? new SurveyAction() : null; }
+            p.closeContainer();
+            return true;
+        }
+        // (in lava or on fire the way out comes first; under water with little air, the way up)
+        // (burning with a mob upon it the fight comes first: at dawn zombies set it alight, and it took six blows in 85 ticks without a strike)
+        if (!was && (p.isInLava() || (p.isOnFire() || fleeT > 0) && mcbc.Care.mobs(mc, 4) == 0 || surfaceT != 0)) return false;
+        if (!was && fleeT > 0) { fleeT = 0; hazardCool = 40; GatherWalk.cancel(); }   // (else one fire at dawn counted up to the run's end)
+        boolean mine = mcbc.Care.tick(mc, !GatherBaritone.pathing(), this::note);
+        if (mine && !was) handOver(mc);
+        if (!mine && was) GatherBaritone.hold(false);
+        return mine;
+    }
+
+    /** Care has the player from now on: Baritone stands still. */
+    private void handOver(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        GatherBaritone.hold(true);
+        // a step with a menu open or its hands on something is planned again afterwards; a walk or Baritone's mining just waits
+        if (action != null) {
+            action.letGo(mc);
+            if (!(action instanceof GatherAction || action instanceof HuntAction || action instanceof GoHome || action instanceof WalkToSite)) { action.stop(mc); action = state == State.SURVEY ? new SurveyAction() : null; }
+        }
+        AimFree.digTarget = null;
+        if (p.containerMenu != p.inventoryMenu) p.closeContainer();
+    }
+
+    /** The run ends or the player has the controls: care lets go of the player. */
+    private void endCare() {
+        dropEscape(Minecraft.getInstance());
+        if (!mcbc.Care.on()) return;
+        mcbc.Care.stop();
+        GatherBaritone.hold(false);
+    }
+
+    private Step lastStep;
+    private static String made(Step s) {
+        return s instanceof Step.Gather g ? g.item() : s instanceof Step.Craft c ? c.recipe().output() : s instanceof Step.Smelt m ? m.recipe().output() : null;
+    }
+
+    /**
+     * A step that failed thrice and was there for leaves: the leaves themselves, or something only the shears for them
+     * need. They are left out of the build and the run goes on, rather than ending. False: not such a step.
+     */
+    private boolean leaveLeavesOut(Minecraft mc, Action done) {
+        if (!Sources.shearsOn() || depotGoal != null) return false;
+        List<String> kinds = new ArrayList<>(goal.keySet());
+        kinds.removeIf(k -> !Sources.SHEARED.contains(k));
+        if (kinds.isEmpty()) return false;
+        if (done instanceof GatherAction ga && Sources.SHEARED.contains(ga.g.item())) kinds.retainAll(ga.g.anyOf());
+        else {
+            String what = made(lastStep);
+            if (what == null) return false;
+            Map<String, Integer> was = new LinkedHashMap<>(goal);
+            goal.keySet().removeAll(kinds);
+            boolean still = plan(mc).steps().stream().anyMatch(s -> what.equals(made(s)));
+            goal.clear();
+            goal.putAll(was);
+            if (still) return false;
+        }
+        Map<String, Integer> have = carried(mc.player);
+        Storage.Held h = storage == null ? null : storage.held();
+        boolean any = false;
+        for (String k : kinds) {
+            int got = have.getOrDefault(k, 0) + (h == null ? 0 : h.supplyHas().getOrDefault(k, 0));
+            int shortBy = goal.get(k) - got;
+            if (shortBy <= 0) continue;
+            if (got > 0) goal.put(k, got); else goal.remove(k);
+            gaps.items().merge(GameFacts.item(k), shortBy, Integer::sum);
+            gaps.why().putIfAbsent(GameFacts.item(k), "not found to shear");
+            String m = shortBy + " " + k + " could not be got: left out of the build, which goes on without them";
+            note("  " + m);
+            say(m);
+            any = true;
+        }
+        return any;
+    }
+
     private int surfaceT;
 
     /** Under water with the air running out (Baritone can stand still there, failing to find a path): swim up first.
@@ -959,6 +1652,7 @@ public final class GatherRun {
         boolean under = p.isUnderWater();
         if (surfaceT == 0 && !(under && p.getAirSupply() < 150)) return false;
         if (surfaceT == 0) {
+            if (action instanceof ConcreteAction) action.letGo(mc);   // (its sneak key would hold it down)
             note("  under water with little air: swimming up");
             try { GatherWalk.cancel(); } catch (RuntimeException | LinkageError e) { /* nothing */ }
         }
@@ -979,10 +1673,12 @@ public final class GatherRun {
                     p.setYRot((float) (Mth.atan2(openCol.getZ() + 0.5 - p.getZ(), openCol.getX() + 0.5 - p.getX()) * Mth.RAD_TO_DEG) - 90f);
                     mc.options.keyUp.setDown(true);
                 }
+                if (openCol == null && surfaceT < 20 * 60 && digOut(mc, p, head)) return true;
             } else mc.options.keyUp.setDown(false);
             if (surfaceT > 20 * 15) { stopSurfacing(mc); return false; }
             return true;
         }
+        stopDigOut(mc);
         mc.options.keyUp.setDown(false);
         if (surfaceT < 10000) surfaceT = 10000;
         if (++surfaceT < 10000 + 30) { mc.options.keyJump.setDown(true); return true; }
@@ -992,9 +1688,59 @@ public final class GatherRun {
 
     private BlockPos openCol;
 
+    /** No open way to air: along the cheapest one (mcb.gather.WaterExit), digging what is in it. False: there is none. */
+    private boolean digOut(Minecraft mc, LocalPlayer p, BlockPos head) {
+        int[] c = mcb.gather.WaterExit.next(new mcb.gather.WaterExit.World() {
+            @Override public boolean open(int x, int y, int z) { return GatherRun.open(mc, new BlockPos(x, y, z)); }
+            @Override public boolean air(int x, int y, int z) { BlockPos q = new BlockPos(x, y, z); return GatherRun.open(mc, q) && mc.level.getFluidState(q).isEmpty(); }
+            @Override public int dig(int x, int y, int z) { return digTicksWet(mc, new BlockPos(x, y, z)); }
+        }, head.getX(), head.getY(), head.getZ());
+        if (c == null) { stopDigOut(mc); return false; }
+        BlockPos to = new BlockPos(c[0], head.getY(), c[1]), shut = !open(mc, to) ? to : !open(mc, to.below()) ? to.below() : null;
+        if (shut != null) {
+            // from the ground if there is any: off it breaking takes five times as long
+            mc.options.keyJump.setDown(false); mc.options.keyUp.setDown(false);
+            if (!shut.equals(digOutAt)) { note("  under a ceiling: digging out at " + shut.getX() + " " + shut.getY() + " " + shut.getZ()); holdBestTool(mc, mc.level.getBlockState(shut)); digOutAt = shut; }
+            lookAt(p, Vec3.atCenterOf(shut));
+            AimFree.digTarget = shut;
+            mc.options.keyAttack.setDown(true);
+            return true;
+        }
+        stopDigOut(mc);
+        // to the middle of its own cell first where the body would catch on the corner
+        double ox = head.getX() + 0.5 - p.getX(), oz = head.getZ() + 0.5 - p.getZ();
+        boolean alongX = to.getX() != head.getX(), off = Math.abs(alongX ? oz : ox) > 0.18;
+        double tx = off ? ox : to.getX() + 0.5 - p.getX(), tz = off ? oz : to.getZ() + 0.5 - p.getZ();
+        p.setYRot((float) (Mth.atan2(tz, tx) * Mth.RAD_TO_DEG) - 90f);
+        mc.options.keyUp.setDown(true);
+        return true;
+    }
+
+    private BlockPos digOutAt;
+
+    private void stopDigOut(Minecraft mc) {
+        if (digOutAt == null) return;
+        mc.options.keyAttack.setDown(false); AimFree.digTarget = null; digOutAt = null;
+    }
+
+    /** Ticks to dig the block with the head under water, the feet on the ground; -1: not to be broken (the build, a container, lava beside it, too slow). */
+    private static int digTicksWet(Minecraft mc, BlockPos q) {
+        if (!GatherRules.mayBreak(q.getX(), q.getY(), q.getZ())) return -1;
+        for (net.minecraft.core.Direction d : net.minecraft.core.Direction.values()) if (mc.level.getFluidState(q.relative(d)).is(net.minecraft.tags.FluidTags.LAVA)) return -1;
+        BlockState s = mc.level.getBlockState(q);
+        float speed = 1.0f; boolean right = !s.requiresCorrectToolForDrops();
+        for (int i = 0; i < 36; i++) {
+            net.minecraft.world.item.ItemStack st = mc.player.getInventory().getItem(i);
+            speed = Math.max(speed, st.getDestroySpeed(s)); right |= st.isCorrectToolForDrops(s);
+        }
+        int t = (int) Math.ceil(5 * s.getDestroySpeed(mc.level, q) * (right ? 30.0f : 100.0f) / speed);
+        return t > 400 ? -1 : t;
+    }
+
     private void stopSurfacing(Minecraft mc) {
         mc.options.keyJump.setDown(false); mc.options.keyUp.setDown(false);
         surfaceT = 0; openCol = null;
+        stopDigOut(mc);
     }
 
     /** Nothing to collide with (water, air, seagrass...). */
@@ -1054,6 +1800,7 @@ public final class GatherRun {
     /** Runs from lava or fire next to the player; true while it does (the step waits). Six times in 10 min (game time): stops the run alive. */
     private boolean hazardTick(Minecraft mc) {
         LocalPlayer p = mc.player;
+        if ((fleeT > 0 || hazardCool > 0) && sealTick(mc, p)) return true;
         if (fleeT > 0) {
             fleeT--;
             if (fleeT == 0 || (fleeT < 190 && !GatherWalk.walking())) { fleeT = 0; hazardCool = 40; GatherWalk.cancel(); return false; }
@@ -1068,6 +1815,7 @@ public final class GatherRun {
         if (hz == null) hz = p.blockPosition();
         note("  lava or fire at " + hz.toShortString() + (p.isInLava() ? " (in it)" : p.isOnFire() ? " (on fire)" : "") + ": walking away from it (" + fled + ")");
         if (action instanceof SurveyAction sv && sv.v != null && ++sv.v.box.fled >= 2) sv.v.box.skipped = "lava or fire on the way to it";
+        if (action instanceof ObsidianAction oa) oa.fledOnTheWay(hz);
         if (action != null) action.stop(mc);   // (the keys it holds, its dig target, its open menu)
         GatherWalk.cancel();
         if (watch != null) watch.limits.fled(hz.getX(), hz.getY(), hz.getZ());
@@ -1077,6 +1825,145 @@ public final class GatherRun {
         fleeT = 200;
         phase = "walking away from lava";
         return true;
+    }
+
+    private int escStill, escT;
+    private Vec3 escAt;
+    private boolean escaping;
+    /** Where it began. */
+    private int[] escFrom;
+
+    /** Lava within r sideways of the cell, up to 3 over it and r - 1 under it (r 1: what lies lower does not come to it). */
+    private static boolean lavaAt(Minecraft mc, BlockPos c, int r) {
+        BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
+        for (int dy = 1 - r; dy <= 3; dy++) for (int dz = -r; dz <= r; dz++) for (int dx = -r; dx <= r; dx++)
+            if (mc.level.getFluidState(q.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz)).is(net.minecraft.tags.FluidTags.LAVA)) return true;
+        return false;
+    }
+
+    /**
+     * Lava reached it in the base's area, where nothing may be dug, and fleeing left it standing: by its own keys on foot if there is a way
+     * ({@link mcb.gather.LavaDig}), else through natural ground ({@link BaseGuard#escapeOk}). True while it does.
+     */
+    private boolean escapeTick(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        if (!escaping) {
+            if (fleeT == 0 && hazardCool == 0 || storage == null || !storage.inBase(p.getX(), p.getY(), p.getZ(), 2)) { escAt = null; return false; }
+            Vec3 at = p.position();
+            if (escAt == null || at.distanceToSqr(escAt) > 0.25) { escAt = at; escStill = 0; return false; }
+            if (++escStill < 4) return false;
+        }
+        BlockPos f = p.blockPosition();
+        if (!lavaAt(mc, f, escaping ? 3 : 1) || ++escT > 20 * 30) { endEscape(mc); return false; }
+        if (!escaping) escFrom = new int[] {f.getX(), f.getY(), f.getZ()};
+        mcb.gather.LavaDig.World w = new mcb.gather.LavaDig.World() {
+            @Override public int at(int x, int y, int z) { return lavaCell(mc, x, y, z); }
+            @Override public int dig(int x, int y, int z) { return escapeTicks(mc, new BlockPos(x, y, z)); }
+        };
+        mcb.gather.LavaDig.Step s = mcb.gather.LavaDig.next(w, escFrom, f.getX(), f.getY(), f.getZ(), false);
+        if (s == null) s = mcb.gather.LavaDig.next(w, escFrom, f.getX(), f.getY(), f.getZ(), true);
+        if (s == null || s.there()) { endEscape(mc); return false; }
+        if (!escaping) {
+            escaping = true; escT = 0;
+            if (action != null) action.stop(mc);
+            action = state == State.SURVEY ? new SurveyAction() : null;
+            GatherWalk.cancel();
+            phase = "getting away from lava";
+        }
+        if (s.shut() != null) {
+            BlockPos b = new BlockPos(s.shut()[0], s.shut()[1], s.shut()[2]);
+            mc.options.keyUp.setDown(false); mc.options.keyJump.setDown(false);
+            if (!b.equals(BaseGuard.escape)) {
+                note("  shut in with lava coming (health " + Math.round(p.getHealth()) + "): digging out at " + b.toShortString() + " (" + net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(mc.level.getBlockState(b).getBlock()).getPath() + ")");
+                holdBestTool(mc, mc.level.getBlockState(b));
+                BaseGuard.escape = b;
+            }
+            lookAt(p, Vec3.atCenterOf(b));
+            AimFree.digTarget = b;
+            mc.options.keyAttack.setDown(true);
+            return true;
+        }
+        stopEscapeDig(mc);
+        p.setYRot((float) (Mth.atan2(s.z() + 0.5 - p.getZ(), s.x() + 0.5 - p.getX()) * Mth.RAD_TO_DEG) - 90f);
+        p.setXRot(0);
+        mc.options.keyUp.setDown(true);
+        mc.options.keyJump.setDown(s.y() > f.getY());
+        return true;
+    }
+
+    /** Ticks to dig the block on the way from lava with the best tool carried; -1: it stays. */
+    private int escapeTicks(Minecraft mc, BlockPos q) {
+        if (GatherBridge.inBox(schem, origin, q, 0) || !BaseGuard.escapeOk(mc.level, q)) return -1;
+        BlockState s = mc.level.getBlockState(q);
+        float speed = 1.0f; boolean right = !s.requiresCorrectToolForDrops();
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = mc.player.getInventory().getItem(i);
+            if (st.getDestroySpeed(s) > speed) { speed = st.getDestroySpeed(s); right = !s.requiresCorrectToolForDrops() || st.isCorrectToolForDrops(s); }
+        }
+        // (what falls down after it takes a moment more)
+        return 1 + (int) Math.ceil(s.getDestroySpeed(mc.level, q) * (right ? 30.0f : 100.0f) / speed) + (mc.level.getBlockState(q.above()).getBlock() instanceof net.minecraft.world.level.block.FallingBlock ? 20 : 0);
+    }
+
+    private void stopEscapeDig(Minecraft mc) {
+        if (BaseGuard.escape == null) return;
+        mc.options.keyAttack.setDown(false); AimFree.digTarget = null; BaseGuard.escape = null;
+    }
+
+    /** The run pauses or ends in the middle of it: the keys are let go. */
+    private void dropEscape(Minecraft mc) {
+        if (!escaping) return;
+        escaping = false; escAt = null; escStill = 0; escT = 0;
+        stopEscapeDig(mc);
+        mc.options.keyUp.setDown(false); mc.options.keyJump.setDown(false);
+    }
+
+    private void endEscape(Minecraft mc) {
+        escAt = null; escStill = 0; escT = 0;
+        if (!escaping) return;
+        dropEscape(mc);
+        note("  away from the lava at " + mc.player.blockPosition().toShortString() + " (health " + Math.round(mc.player.getHealth()) + ")");
+        fleeT = 0; hazardCool = 40;   // (as after any flight)
+    }
+
+    private int sealStill, sealWait;
+    private Vec3 sealAt;
+
+    /** Fleeing, but it stands still and lava touches it: a block it carries goes into that lava (mcb.gather.LavaSeal). Life comes before what the plan needs them for. */
+    private boolean sealTick(Minecraft mc, LocalPlayer p) {
+        Vec3 at = p.position();
+        if (sealAt == null || at.distanceToSqr(sealAt) > 0.25) { sealAt = at; sealStill = 0; return false; }
+        if (++sealStill < 8 || sealWait > 0 && --sealWait > 0) return false;
+        BlockHitResult[] on = new BlockHitResult[1];
+        BlockPos f = p.blockPosition();
+        int[] c = mcb.gather.LavaSeal.next(new mcb.gather.LavaSeal.World() {
+            @Override public boolean lava(int x, int y, int z) { return mc.level.getFluidState(new BlockPos(x, y, z)).is(net.minecraft.tags.FluidTags.LAVA); }
+            @Override public boolean placeable(int x, int y, int z) { return (on[0] = sealFace(mc, p, new BlockPos(x, y, z))) != null; }
+        }, f.getX(), f.getY(), f.getZ());
+        if (c == null || !hold(mc, st -> THROW.contains(net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(st.getItem()).getPath()))) return false;
+        if (action != null) action.stop(mc);
+        GatherWalk.cancel();
+        lookAt(p, on[0].getLocation());
+        if (mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, on[0]).consumesAction()) { p.swing(InteractionHand.MAIN_HAND); note("  no way from the lava: shut it off at " + c[0] + " " + c[1] + " " + c[2]); }
+        sealWait = 4;
+        return true;
+    }
+
+    /** What to click on to put a block into the lava cell c: a full face in sight; null: none, or no block may go there (the build, the base, the player's own body). */
+    private BlockHitResult sealFace(Minecraft mc, LocalPlayer p, BlockPos c) {
+        if (GatherBridge.inBox(schem, origin, c, 0) || storage != null && storage.inBase(c.getX(), c.getZ(), 0)) return null;
+        if (p.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(c))) return null;
+        Vec3 eye = p.getEyePosition();
+        for (Direction d : Direction.values()) {
+            BlockPos n = c.relative(d);
+            BlockState s = mc.level.getBlockState(n);
+            if (!s.isFaceSturdy(mc.level, n, d.getOpposite()) || s.getMenuProvider(mc.level, n) != null) continue;
+            Vec3 hit = Vec3.atCenterOf(c).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            if (eye.distanceToSqr(hit) > 4.2 * 4.2) continue;
+            BlockHitResult r = mc.level.clip(new net.minecraft.world.level.ClipContext(eye, hit.add(d.getStepX() * 0.05, d.getStepY() * 0.05, d.getStepZ() * 0.05),
+                net.minecraft.world.level.ClipContext.Block.OUTLINE, net.minecraft.world.level.ClipContext.Fluid.NONE, p));
+            if (r.getType() == net.minecraft.world.phys.HitResult.Type.BLOCK && r.getBlockPos().equals(n) && r.getDirection() == d.getOpposite()) return r;
+        }
+        return null;
     }
 
     /** Blocks Baritone may use as scaffolding, if the run does not need them. */
@@ -1093,14 +1980,19 @@ public final class GatherRun {
     void scaffoldRule(Minecraft mc, Plan plan) {
         Map<String, Integer> have = carried(mc.player);
         Map<String, Integer> g = watch != null ? NetherWatch.keep(goal) : then != null ? goal : withTemp(mc, have, Set.of("grass_block"));
+        // (bulk: the way from the dig to the chests at the site may need a pillar, and every temporary block carried is in the goal)
+        if (bulk != null && (bulk.carrying || depotGoal != null)) g = mcb.gather.bulk.LoadRule.spendable(g, mcb.gather.DirtShort.COUNT);
         Set<String> used = new HashSet<>();
         for (Step s : plan.steps()) {
             if (s instanceof Step.Gather ga) used.addAll(ga.anyOf());
             else if (s instanceof Step.Craft c) for (var slot : c.recipe().slots()) used.addAll(slot);
             else if (s instanceof Step.Smelt sm) { for (var slot : sm.recipe().slots()) used.addAll(slot); used.add(sm.fuel()); }
+            else if (s instanceof Step.Harden h) for (var slot : h.recipe().slots()) used.addAll(slot);
+            else if (s instanceof Step.Strip sp) used.add(sp.from());
         }
         scaffold.round(have, g, used);
         // (own walker) the same for its pillars and bridges, as an order and not a ban. All gathered: this is the way home, which the slack is for
+        OwnWalk.homeward = plan.done();
         OwnWalk.footingFloors = mcb.gather.Footing.floors(g, plan.steps(), plan.done() ? walkSlack::added : k -> 0);
         scaffoldTick(mc);
     }
@@ -1127,6 +2019,7 @@ public final class GatherRun {
     /** The next take from storage: into the inventory, or (more than one load) to the chest at the build site. */
     private Action haul(Minecraft mc, Plan plan) {
         Map<Item, Integer> want = items(plan.take());
+        if (DEPOT_MORE && (siteFull || noDepot) && !gatheredAgain && !fits(mc.player, want) && handRest(want)) return null;
         List<Storage.Box> depots = new ArrayList<>();
         // (one an earlier run left at another site is a supply container like any other)
         for (Storage.Box b : storage.boxes) if (b.depot && !nearSite(b.pos)) b.depot = false;
@@ -1166,6 +2059,103 @@ public final class GatherRun {
         return new HaulAction(want, null);
     }
 
+    // ---- (-Dmcbc.depotGather) what is gathered for the build and does not fit in the bag goes to chests at the site; the build comes after
+
+    /** At the start: the build's items do not fit in the bag, so the chests for the site come first. */
+    private boolean chestsForGathered(Minecraft mc) {
+        if (rounds != 1 || depotGoal != null || noDepot || restocking || then != null || watch != null || storage == null) return false;
+        for (Storage.Box b : storage.boxes) if (b.depot && nearSite(b.pos)) return false;
+        // (the build's own items; the temporary blocks stay in the bag, and a chest for a stack or three is a detour for nothing)
+        Map<String, Integer> rest = new LinkedHashMap<>(goal);
+        storage.held().supplyHas().forEach((k, n) -> rest.computeIfPresent(k, (x, v) -> v > n ? v - n : null));
+        int slots = slotsToBring(mc.player, items(rest));
+        if (slots < 4 || slots <= Chests.freeSlots(mc.player) - 3) return false;
+        int chests = Math.min(12, (slots + 26) / 27);   // (what is beyond these is gathered into the bag, as far as it goes)
+        depotGoal = new LinkedHashMap<>(Map.of("chest", chests));
+        note("more to gather than one load (" + slots + " stacks): first " + chests + " chest(s) for the build site");
+        return true;
+    }
+
+    /** The slots that what is not carried yet will take; 0 when it is less than two stacks' worth. A trip to the site's chests is for two stacks
+     *  ({@link #bagFull}), so a chest for a door's few planks, slabs and stairs was made, set down and never used (seen: 323 ticks for 190). */
+    static int slotsToBring(LocalPlayer p, Map<Item, Integer> want) {
+        Map<Item, Integer> rest = new LinkedHashMap<>();
+        double stacks = 0;
+        for (var e : want.entrySet()) {
+            int n = e.getValue() - count(p, e.getKey());
+            if (n > 0) { rest.put(e.getKey(), n); stacks += n / (double) e.getKey().getDefaultMaxStackSize(); }
+        }
+        return stacks < 2 ? 0 : slotsFor(p, rest);
+    }
+
+    /** What the plan's crafts and smelts still use up: that stays in the bag (in the chest it would only be fetched out again). */
+    private final Map<String, Integer> inputs = new java.util.HashMap<>();
+
+    private static Map<String, Integer> inputsOf(List<Step> steps) {
+        Map<String, Integer> out = new java.util.HashMap<>();
+        for (Step s : steps) {
+            if (s instanceof Step.Craft c) c.uses().forEach((k, n) -> out.merge(k, n, Integer::sum));
+            else if (s instanceof Step.Smelt sm) { sm.uses().forEach((k, n) -> out.merge(k, n, Integer::sum)); out.merge(sm.fuel(), sm.fuelCount(), Integer::sum); }
+        }
+        return out;
+    }
+
+    /** The build's own items in the bag that can wait in a chest (not tools, not the temporary blocks, not what a craft needs). */
+    private Map<Item, Integer> toDeposit(Minecraft mc) {
+        Map<Item, Integer> out = new LinkedHashMap<>();
+        for (var e : items(goal).entrySet()) {
+            Item i = e.getKey();
+            if (i == Items.CHEST || new ItemStack(i).isDamageableItem()) continue;
+            int temporary = planned == null ? 0 : planned.getOrDefault(GameFacts.id(i), 0) - goal.getOrDefault(GameFacts.id(i), 0);
+            int n = count(mc.player, i) - (temporary > 0 ? temporary + 8 : 0) - inputs.getOrDefault(GameFacts.id(i), 0);
+            if (n > 0) out.put(i, n);
+        }
+        return out;
+    }
+
+    /** No more than {@code spare} slots are free, the site has a chest, and taking the build's items there frees two slots or more. */
+    private boolean bagFull(Minecraft mc, int spare) {
+        if (siteFull || storage == null || depotGoal != null || watch != null || Chests.freeSlots(mc.player) > spare
+                || storage.boxes.stream().noneMatch(b -> b.depot && b.usable())) return false;
+        double stacks = 0;
+        for (var e : toDeposit(mc).entrySet()) stacks += e.getValue() / (double) e.getKey().getDefaultMaxStackSize();
+        // (a trip is for a load: two stacks' worth, or half a stack once the bag has one slot or none left and nothing more may be picked up;
+        // for less it went back and forth with one cobblestone at a time)
+        return stacks >= (Chests.freeSlots(mc.player) <= 1 ? 0.5 : 2);
+    }
+
+    private Action deposit(Minecraft mc) {
+        if (mc.player.blockPosition().distSqr(home) > 40 * 40) { wentToSite = false; return new WalkToSite(); }
+        List<Storage.Box> depots = new ArrayList<>();
+        for (Storage.Box b : storage.boxes) if (b.depot && b.usable()) depots.add(b);
+        load.clear();
+        load.putAll(toDeposit(mc));
+        note("the bag is nearly full: taking " + load + " to the site's chests");
+        HaulAction a = new HaulAction(Map.of(), depots);
+        a.alloc = new LinkedHashMap<>();
+        a.sub = "deposit";
+        return a;
+    }
+
+    /** No room to carry more to the site: the containers that hold build blocks become supply containers, so that the builder fetches
+     *  from them itself. False when there is none to hand over (only what a craft needs is left, say). */
+    private boolean handRest(Map<Item, Integer> want) {
+        List<String> handed = new ArrayList<>();
+        for (Storage.Box b : storage.boxes) {
+            if (b.depot || b.supply || !b.usable() || want.keySet().stream().noneMatch(i -> goal.containsKey(GameFacts.id(i)) && b.count(i) > 0)) continue;
+            b.supply = true;
+            mcbc.SupplyBook.addOwn(b.pos);   // (handed over for this site only)
+            handed.add(b.where());
+        }
+        if (handed.isEmpty()) return false;
+        note("no room for more at the site: the builder fetches the rest from " + String.join(", ", handed));
+        // (the builder wants all its temporary blocks in the bag when it starts, and spends some on the way to those containers:
+        // one short was "not started")
+        String temporary = goal.containsKey("dirt") ? "dirt" : goal.containsKey("cobblestone") ? "cobblestone" : null;
+        if (temporary != null) { goal.merge(temporary, 8, Integer::sum); walkSlack.note(temporary, 8); }
+        return true;
+    }
+
     private static Map<Item, Integer> total(Map<Storage.Box, Map<Item, Integer>> alloc) {
         Map<Item, Integer> out = new LinkedHashMap<>();
         for (var e : alloc.values()) for (var i : e.entrySet()) out.merge(i.getKey(), i.getValue(), Integer::sum);
@@ -1197,6 +2187,8 @@ public final class GatherRun {
     }
 
     static final String OK = "ok", BUILD = "build", NO_HAND = "no free hand to open it with";
+    /** -Dmcbc.furnaces=N: the most furnaces one smelt is shared over (1 = one, as before; at most 8). Never more than one in the base. */
+    static int furnaces = Math.max(1, Math.min(8, Integer.getInteger("mcbc.furnaces", 8)));
     /** A station this near (blocks, sideways) is walked back to rather than made again. */
     static final int STATION_R = 24;
     /**
@@ -1212,7 +2204,7 @@ public final class GatherRun {
         McbcMod.event("gather: " + line);
     }
 
-    private void say(String m) {
+    void say(String m) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player != null) mc.player.sendSystemMessage(Component.literal("[MCB] " + m));
         McbcMod.event(m);
@@ -1250,6 +2242,54 @@ public final class GatherRun {
         if (back != null) back.accept(why);
     }
 
+    /** This run plans with the Nether ({@link GameFacts#netherPlanner}): something of the build is only there. */
+    private boolean toNether;
+    /** What the last trip of this build was sent for (item -> how many of it were wanted), and why it came home; null before one. */
+    private Map<String, Integer> tripBefore;
+    private String tripWhy;
+
+    private mcb.gather.Planner base() { return huntless != null ? huntless : toNether ? facts.netherPlanner : facts.planner; }
+
+    /**
+     * The build's run ends here and a {@link NetherRun} takes over; back in the overworld the build is planned again with what the trip
+     * brought. A trip that brought nothing of anything still wanted is not made a second time: the run stops and says why.
+     */
+    private void setOff(Minecraft mc, Step.Trip t) {
+        if (then != null || watch != null || restocking) { fail(mc, "this takes a trip to the Nether for " + t.items() + ", and only a build sets out on one"); return; }
+        if (mcb.gather.Special.inVain(List.of(t), tripBefore) != null) {
+            fail(mc, "the Nether trip brought none of " + t.items() + (tripWhy == null ? "" : ": " + tripWhy));
+            return;
+        }
+        Map<String, Integer> wants = new LinkedHashMap<>(), carried = carried(mc.player);
+        t.items().forEach((k, n) -> wants.put(k, n + carried.getOrDefault(k, 0)));
+        Map<String, Integer> sent = new LinkedHashMap<>(t.items());
+        release(mc);
+        endText = name + ": off to the Nether for " + t.items();
+        endMs = System.currentTimeMillis();
+        endGame = mcbc.GameTime.ms();
+        note(endText);
+        state = State.DONE;
+        last = this;
+        current = null;
+        BlockPos keepFrom = origin, keepTo = origin.offset(schem.sx - 1, schem.sy - 1, schem.sz - 1);
+        String why = NetherRun.forBuild(mc, wants, keepFrom, keepTo, brought -> resume(mc, sent, brought));
+        if (why != null) say("gathering for " + name + " stopped: no trip to the Nether for " + sent + ": " + why);
+    }
+
+    /** Home from the trip ({@code why}: what sent it home early, or null): the build again. */
+    private void resume(Minecraft mc, Map<String, Integer> sent, String why) {
+        Preview p = prepare(mc, name, schem, origin, storage == null ? null : Storage.last());
+        String refused = p.error() != null ? p.error() : p.run().cannotText().isEmpty() ? null : "can't get " + p.run().cannotText();
+        if (refused != null) { say("gathering for " + name + " not taken up again after the Nether: " + refused); return; }
+        // (said as soon as it is home: not after the obsidian for another portal has been made)
+        Step.Trip vain = mcb.gather.Special.inVain(p.plan().steps(), sent);
+        if (vain != null) { say("gathering for " + name + " stopped: the Nether trip brought none of " + vain.items() + (why == null ? "" : ": " + why)); return; }
+        p.run().tripBefore = sent;
+        p.run().tripWhy = why;
+        p.run().startMs = startMs;
+        p.run().start(mc);
+    }
+
     private void surveyed(Minecraft mc) {
         release(mc);
         endMs = System.currentTimeMillis();
@@ -1270,17 +2310,13 @@ public final class GatherRun {
     private boolean gatherAgain(Minecraft mc) {
         String end = mcbc.McbcPort.lastEndText();
         if (!SUPPLY_AGAIN || gatheredAgain || storage == null || end == null || !end.contains("not started: short of")) return false;
-        List<String> out = new ArrayList<>();
-        for (Storage.Box b : storage.boxes) if (b.supply && b.usable()) {
-            if (b.reached) b.supply = false; else b.skipped = "the build could not get to it";
-            out.add(b.where());
-        }
+        List<String> out = giveUpSupplies();
         if (out.isEmpty()) return false;
         gatheredAgain = true;
         if (recover != null) recover.forget();   // (what it gave up because those were to have it, it now has to get)
         note("the build could not start; the run gets itself what " + String.join(", ", out) + " was to give");
-        rememberHeldKeys(mc);
-        saved = GatherBaritone.Saved.apply(KEEP);
+        ownerKeys.remember(mc);
+        saved = GatherBaritone.Saved.apply(keep());
         scaffold.forget();
         BaseGuard.set(buildGuard);
         state = State.RUNNING;
@@ -1315,10 +2351,11 @@ public final class GatherRun {
      */
     private void safetyResume(Minecraft mc) {
         String r = mcbc.McbcPort.pauseReason();
+        if (mcbc.Care.on() && weak(r)) { healAndGoOn(mc, r); return; }
         boolean water = r != null && r.startsWith("in water"), fall = r != null && r.startsWith("falling"), dmg = r != null && r.startsWith("took damage");
         LocalPlayer p = mc.player;
         if (!(water || fall || dmg) || autoResumes >= MAX_AUTO_RESUMES || mcbc.McbcPort.resumeAsked() || p.isDeadOrDying()) { forgetPause(); return; }
-        String owner = ownerInput(mc);
+        String owner = ownerKeys.pressed(mc);
         // (the mouse: also while we walk back and steer; the angles: whatever else turned a standing player)
         if (owner == null && (mouseTurned() || !walkingBack && turnedTheView(p))) owner = "you turned the view";
         if (owner != null) { forgetPause(); GatherBridge.holdBuild(owner); return; }
@@ -1332,6 +2369,88 @@ public final class GatherRun {
         note("the build paused (" + r.replaceAll("\\(.*", "").trim() + "); standing again, going on (" + autoResumes + " of " + MAX_AUTO_RESUMES + ")");
         forgetPause();
         GatherBridge.resumeBuild();
+    }
+
+    /** Pauses of a survival launch that pass by themselves: low health, hunger, damage. */
+    private static boolean weak(String r) {
+        String k = mcb.bot.SafetyRule.kind(r);
+        return "health".equals(k) || "hungry".equals(k) || "damage".equals(k) || "lava_fire".equals(k) || "lava".equals(k) || "fire".equals(k);
+    }
+    /** The health a paused build goes on with, and how long it waits for it when nothing heals the player any more (ticks). */
+    static final float HEALED = 14;
+    static final int NO_HEAL_TICKS = 20 * 60;
+    private int healT, noGainT, heals;
+    private float healBest;
+
+    /**
+     * A gathered build paused for low health or hunger: it stood there for ever ("health low (7.2)", food below 18,
+     * the bread in its pockets). Fighting and eating ({@link mcbc.Care}) go on in the pause; healed, or when no more healing comes,
+     * the build goes on. Never while the player has the controls.
+     */
+    private void healAndGoOn(Minecraft mc, String r) {
+        LocalPlayer p = mc.player;
+        if (mcbc.McbcPort.resumeAsked() || p.isDeadOrDying()) { endErrand(mc); endCare(); forgetPause(); healT = 0; return; }
+        String owner = ownerKeys.pressed(mc);
+        if (owner == null && mouseTurned()) owner = "you turned the view";
+        if (owner != null) { endErrand(mc); endCare(); forgetPause(); healT = 0; GatherBridge.holdBuild(owner); return; }
+        if (lavaTick(mc)) return;
+        if (healT++ == 0) { note("the build paused (" + r + "): resting"); healBest = p.getHealth(); noGainT = 0; pausedAt = p.blockPosition(); }
+        if (careTick(mc)) return;
+        if (p.getHealth() > healBest) { healBest = p.getHealth(); noGainT = 0; }
+        noGainT++;
+        boolean starving = p.getFoodData().getFoodLevel() <= mcbc.Config.minFood;
+        boolean well = p.getHealth() >= HEALED && !starving && !p.isOnFire();
+        if (healT < PAUSE_TICKS || !p.onGround() || mc.gui.screen() != null) return;
+        if (!well) {
+            // (nothing in the pockets heals it: it hunts, once in a while; with nothing to hunt either it goes on as it is. Standing here for
+            // good helps nobody: seen at health 3.7, food 16, nothing to eat)
+            if (errand != null || !canHeal(p) && mc.level.getGameTime() >= huntAfter && prey(mc) != null) { if (!huntErrand(mc)) noGainT = 0; return; }
+            if (noGainT < NO_HEAL_TICKS && canHeal(p)) return;
+            if (noGainT < 20 * 5) return;
+        }
+        // (after a hunt: back first, the builder plans from beside its build)
+        // (a fight or a run moves it too. No way back without placing, a pig below a ledge: the run's own way home, which pillars. Resumed
+        // from down there the build placed nothing: 0 of 56)
+        boolean far = (hunted || p.blockPosition().distSqr(pausedAt) > 8 * 8) && p.blockPosition().distSqr(home) > 2.5 * 2.5;
+        if (far && pauseTicks < CARE_BACK_TICKS) { pauseTicks++; walkBack(); return; }
+        hunted = false;
+        if (far) { note("  no way back to the build without placing: going back as after a gather"); healT = 0; comeBack(mc); return; }
+        forgetPause();
+        note("rested for " + healT / 20 + " s (health " + Math.round(p.getHealth()) + ", food " + p.getFoodData().getFoodLevel() + "): the build goes on (" + ++heals + ")");
+        healT = 0;
+        if (!well) say("going on weak: health " + Math.round(p.getHealth()) + ", food " + p.getFoodData().getFoodLevel() + ", nothing to eat");
+        GatherBridge.resumeWeak(!well);
+    }
+
+    /** A hunt while the build is paused: nothing is broken or placed on the way, the build stands here. */
+    private HuntAction errand;
+    private boolean hunted;
+    private BlockPos pausedAt;
+    static final int CARE_BACK_TICKS = 20 * 15;
+
+    /** One tick of it; false: it is over. */
+    private boolean huntErrand(Minecraft mc) {
+        if (errand == null) {
+            errand = new HuntAction();
+            hunted = true;
+            endSafetyWalk();
+            note("  " + errand + " while the build waits (food " + mc.player.getFoodData().getFoodLevel() + ", nothing to eat carried)");
+            pauseSaved = GatherBaritone.Saved.apply(List.of());
+            GatherBaritone.rules(false, false);
+            BaseGuard.set(new BaseGuard(0, 0, 0, 0, true, null, null));
+        }
+        viewYaw = Float.NaN;
+        if (errand.tick(mc) == null) return true;
+        endErrand(mc);
+        return false;
+    }
+
+    private void endErrand(Minecraft mc) {
+        if (errand == null) return;
+        errand.stop(mc);
+        errand = null;
+        BaseGuard.clear();
+        if (pauseSaved != null) { pauseSaved.restore(); pauseSaved = null; }
     }
 
     /** As the builder's own rule (Job): the view moved while nothing of ours was steering. */
@@ -1378,6 +2497,7 @@ public final class GatherRun {
     int needAtFetch;
     int restocks;
     boolean restocking;
+    private boolean comingBack;
     private Map<String, Integer> fullGoal;
 
     /** The build paused while the run watches it: what the run may do about it by itself. */
@@ -1386,7 +2506,7 @@ public final class GatherRun {
         if (key == null || !mayFetch()) { safetyResume(mc); return; }
         if (mcbc.McbcPort.resumeAsked()) return;
         forgetPause();
-        String owner = ownerInput(mc);
+        String owner = ownerKeys.pressed(mc);
         if (owner == null && mouseTurned()) owner = "you turned the view";
         if (owner != null) { GatherBridge.holdBuild(owner); return; }   // (the player has the controls: the pause is theirs now)
         startRestock(mc, key, mcbc.McbcPort.restockCount());
@@ -1432,20 +2552,36 @@ public final class GatherRun {
         goal.clear();
         goal.put(key, n);
         keepForBuild(mc, key);
+        if (recover != null) recover.forget();   // (a goal of its own: nothing tried for it yet)
         note("the build ran out of " + key + ": " + n + " more needed; gathering them first (" + restocks + " of " + MAX_RESTOCKS + ")");
-        saved = GatherBaritone.Saved.apply(KEEP);
+        leaveBuild("gathering " + n + " " + key);
+    }
+
+    /** Back to a paused build with nothing to fetch: the end of a gather walks there (and pillars), then resumes it. */
+    private void comeBack(Minecraft mc) {
+        forgetPause();
+        endCare();
+        restocking = comingBack = true;
+        fullGoal = new LinkedHashMap<>(goal);
+        goal.clear();
+        leaveBuild("back to the build");
+    }
+
+    private void leaveBuild(String what) {
+        saved = GatherBaritone.Saved.apply(keep());
         scaffold.forget();   // (the player's scaffolding list was given back: the next round sets the run's again)
         guardUp();
         keepBox();
         mouseSeen = mouseMoves;
         action = null;
         sameFailures = 0; lastFailure = null;
-        phase = "gathering " + n + " " + key;
+        phase = what;
         state = State.RUNNING;
     }
 
     /** What the build ran out of can't be had (one of the few there were is lost): the rest is built without it, and the end names it. */
     private void goWithout(Plan plan) {
+        stopSay = null;   // (the run goes on)
         note("can't get what the build ran out of: " + new java.util.TreeMap<>(plan.cannot()) + "; it goes on without it");
         // (only the item it was sent for: the goal also holds what the build still needs and is carried, see keepForBuild)
         String key = mcbc.McbcPort.restockKey();
@@ -1460,7 +2596,7 @@ public final class GatherRun {
 
     private void endRestock() {
         if (!restocking) return;
-        restocking = false;
+        restocking = comingBack = false;
         goal.clear(); goal.putAll(fullGoal);
         BaseGuard.standing(null);
     }
@@ -1474,10 +2610,33 @@ public final class GatherRun {
         note("the build no longer waits for the missing blocks: not fetching them");
     }
 
+    /** The supply containers that were to give what the build is short of count as such no more; returns where they are. Bulk
+     *  gathering's chests at the site stay what they are: the run filled them for the builder, and their content is more than
+     *  one load, which cannot be carried as ordinary stock. */
+    List<String> giveUpSupplies() {
+        List<String> out = new ArrayList<>();
+        for (Storage.Box b : storage.boxes) if (b.supply && b.usable() && !(b.depot && bulk != null)) {
+            if (b.reached) b.supply = false; else b.skipped = "the build could not get to it";
+            out.add(b.where());
+        }
+        return out;
+    }
+
     private void finish(Minecraft mc) {
         endSafetyWalk();
         String verdict = mcbc.McbcPort.lastEndText();
         pass = verdict != null && verdict.contains(" - PASS");
+        // (a creeper met or run from can leave the bot off the builder's map, where it writes the rest off "no way to place" (14 of 2,400 simulated
+        // nights): walk back as after gathering and build what is missing)
+        if (!pass && mcbc.Care.on() && backToBuild < BACK_TO_BUILD && !mc.player.isDeadOrDying() && offTheMap(mc.player.blockPosition())) {
+            backToBuild++;
+            note("  the build ended with blocks missing and the bot off its map (" + mc.player.blockPosition().toShortString() + "): back, and build again (" + backToBuild + " of " + BACK_TO_BUILD + ")");
+            forgetPause();
+            endCare();
+            goal.clear();
+            leaveBuild("back to the build");
+            return;
+        }
         endText = name + ": gathered in " + secs(buildStartMs - startMs) + ", built in " + secs(System.currentTimeMillis() - buildStartMs) + ". " + (verdict == null ? "" : verdict);
         endMs = System.currentTimeMillis();
         endGame = mcbc.GameTime.ms();
@@ -1488,6 +2647,13 @@ public final class GatherRun {
         current = null;
     }
 
+    static final int BACK_TO_BUILD = 3, MAP_MARGIN = 6;   // (the builder's map: the box and 6 round it, mcbc.Job)
+    private int backToBuild;
+
+    private boolean offTheMap(BlockPos p) {
+        return p.getX() < origin.getX() - MAP_MARGIN || p.getX() >= origin.getX() + schem.sx + MAP_MARGIN || p.getZ() < origin.getZ() - MAP_MARGIN || p.getZ() >= origin.getZ() + schem.sz + MAP_MARGIN;
+    }
+
     static String secs(long ms) { return String.format(Locale.ROOT, "%.0f s", ms / 1000.0); }
 
     private void release(Minecraft mc) {
@@ -1495,6 +2661,9 @@ public final class GatherRun {
         try { if (action != null) action.stop(mc); } catch (RuntimeException | LinkageError e) { McbcMod.LOG.warn("[mcbc] gather: stopping " + action, e); }
         action = null;
         endSafetyWalk();
+        endErrand(mc);
+        endCare();
+        endLava(mc);
         if (surfaceT != 0) stopSurfacing(mc);
         BaseGuard.clear();
         try { GatherWalk.cancel(); } catch (RuntimeException | LinkageError e) { /* nothing */ }
@@ -1504,6 +2673,8 @@ public final class GatherRun {
 
     public void pause(Minecraft mc, String why) {
         if (state != State.RUNNING) return;
+        endCare();
+        endLava(mc);
         if (action != null) action.stop(mc);
         action = null;
         if (surfaceT != 0) stopSurfacing(mc);
@@ -1523,11 +2694,12 @@ public final class GatherRun {
 
     public void resume(Minecraft mc) {
         if (state != State.PAUSED) return;
-        rememberHeldKeys(mc);
-        saved = GatherBaritone.Saved.apply(KEEP);
+        ownerKeys.remember(mc);
+        saved = GatherBaritone.Saved.apply(keep());
         if (watch != null) GatherBaritone.explore(false);
         scaffold.forget();   // (the player's scaffolding list is back: the next round sets the run's again)
         BaseGuard.set(pausedGuard);
+        if (bulk != null) bulk.unwatched();
         if (restocking) keepBox();
         mouseSeen = mouseMoves;
         state = State.RUNNING;
@@ -1537,41 +2709,9 @@ public final class GatherRun {
 
     public void stop(Minecraft mc, String why) {
         if (watch != null && NetherRun.current != null) { NetherRun.current.stop(mc, why); return; }   // (both: it ends this one)
-        if (state == State.BUILDING) { endSafetyWalk(); state = State.DONE; current = null; last = this; return; }
+        if (state == State.BUILDING) { endErrand(mc); endCare(); endSafetyWalk(); state = State.DONE; current = null; last = this; return; }
         endRestock();   // (the player's stop: the caller ends the paused build itself)
         fail(mc, why);
-    }
-
-    // ---- the player takes over
-    private KeyMapping[] controls(Minecraft mc) {
-        var o = mc.options;
-        // (as Safety counts them for a build)
-        List<KeyMapping> keys = new ArrayList<>(java.util.Arrays.asList(o.keyUp, o.keyDown, o.keyLeft, o.keyRight, o.keyJump, o.keyShift, o.keyAttack, o.keyUse, o.keyInventory, o.keyDrop, o.keySwapOffhand));
-        if (o.keyHotbarSlots != null) keys.addAll(java.util.Arrays.asList(o.keyHotbarSlots));
-        keys.removeIf(java.util.Objects::isNull);   // (a test's bare Options)
-        return keys.toArray(new KeyMapping[0]);
-    }
-
-    private void rememberHeldKeys(Minecraft mc) {
-        heldAtStart.clear();
-        for (KeyMapping k : controls(mc)) if (mcbc.Keys.isPressed(k)) heldAtStart.add(k);
-    }
-
-    static final String SCREEN = "a screen was opened";
-
-    private String ownerInput(Minecraft mc) {
-        var screen = mc.gui.screen();
-        if (screen != null && !(screen instanceof AbstractContainerScreen) && !(screen instanceof ChatScreen)
-            && !screen.getClass().getName().startsWith("mcbc.")) return SCREEN + " (" + screen.getClass().getSimpleName() + ")";
-        // in Tactical View's watch mode the keys move the camera; with a screen open they type
-        boolean elsewhere = mcbc.TacticalWatch.pose() != null || screen != null;
-        for (KeyMapping k : controls(mc)) {
-            boolean down = mcbc.Keys.isPressed(k);
-            if (!down) heldAtStart.remove(k);
-            else if (elsewhere) heldAtStart.add(k);
-            else if (!heldAtStart.contains(k)) return "you pressed " + k.getName().replace("key.", "");
-        }
-        return null;
     }
 
     // ------------------------------------------------------------------------------------------------- for the tests
@@ -1606,6 +2746,7 @@ public final class GatherRun {
         m.put("taken", r.taken);
         m.put("leftAtSite", r.left);
         m.put("trips", r.trips);
+        if (r.bulk != null) m.put("bulk", r.bulk.describe());
         m.put("escapes", r.escapes);
         m.put("guardRefused", BaseGuard.refused());
         if (r.storage != null) {
@@ -1631,12 +2772,15 @@ public final class GatherRun {
 
     public State state() { return state; }
 
+    /** A strip step is at work (it takes its own block back; else {@link StripYard#tick} does). */
+    boolean stripping() { return state == State.RUNNING && action instanceof StripAction; }
+
     public Map<String, Integer> goal() { return goal; }
 
     // ---------------------------------------------------------------------------------------------------------- actions
 
     /** One step being done; tick returns null while busy, {@link #OK} when done, else why it failed. */
-    private abstract static class Action {
+    abstract static class Action {
         int t;
         abstract String tick(Minecraft mc);
         void stop(Minecraft mc) { }
@@ -1656,6 +2800,11 @@ public final class GatherRun {
     }
 
     // ---- storage
+
+    /** A {@link Visit} for {@link Bulk}'s deposits. */
+    Object visit(Storage.Box box) { return new Visit(box); }
+
+    String visitTick(Object visit, Minecraft mc) { return ((Visit) visit).tick(mc); }
 
     /** Walks to a container (placing nothing, and in the base breaking nothing) and opens it with an empty hand. */
     private final class Visit {
@@ -1709,6 +2858,11 @@ public final class GatherRun {
                         t = openT = 0;
                         return null;
                     }
+                    // (a container of bulk gathering's: still its own? Asked on the tick the menu would count as open)
+                    if (bulk != null && openT >= 3 && m != p.inventoryMenu && m.containerId != menuId && Chests.isBoxMenu(m) && Answers.filled(m)) {
+                        String doubt = bulk.doubt(box, mc, m);
+                        if (doubt != null) return doubt;
+                    }
                     if (m != p.inventoryMenu && m.containerId != menuId && Chests.isBoxMenu(m) && Answers.filled(m)) return ++openT >= 4 ? OK : null;
                     if (++t > 100) lateMenus++;
                     if (t > 100) return "it does not open" + (box.kind.endsWith("chest") ? " (a block on top of it?)" : "");
@@ -1725,11 +2879,12 @@ public final class GatherRun {
 
         @Override String tick(Minecraft mc) {
             LocalPlayer p = mc.player;
+            if (!storage.knowsNatural()) return null;
             if (v == null) {
                 Storage.Box next = null;
                 double bd = Double.MAX_VALUE;
                 for (Storage.Box b : storage.boxes) {
-                    if (b.read || b.skipped != null) continue;
+                    if (!b.given || b.read || b.skipped != null) continue;
                     double d = b.pos.distSqr(p.blockPosition());
                     if (d < bd) { bd = d; next = b; }
                 }
@@ -1851,7 +3006,7 @@ public final class GatherRun {
                 }
                 case "deposit" -> {
                     depositT++;
-                    if (depotIx >= depots.size()) { note("  the site's chests are full; keeping " + trip); sub = "done"; return null; }
+                    if (depotIx >= depots.size()) { note("  the site's chests are full; keeping " + trip); siteFull = true; sub = "done"; return null; }
                     Storage.Box d = depots.get(depotIx);
                     if (v == null) { v = new Visit(d); phase = "taking it to the chest at the build site"; }
                     String r = v.tick(mc);
@@ -1908,6 +3063,30 @@ public final class GatherRun {
         String sub = "walk";
         int walkT, holdWait, placeT, placed, need;
         BlockPos spot;
+        /** A cell elsewhere round the box, being walked to, when none is in reach from here. */
+        BlockPos aim;
+        int aimT;
+        final Set<BlockPos> tried = new HashSet<>();
+
+        /** (depotMore) Walks to where another chest could go. False when there is nowhere left to try. */
+        private boolean elsewhere(Minecraft mc) {
+            LocalPlayer p = mc.player;
+            if (aim == null) {
+                if (tried.size() >= 6) return false;
+                double bd = Double.MAX_VALUE;
+                for (int x = -3; x < schem.sx + 3; x++) for (int z = -3; z < schem.sz + 3; z++) for (int y = -1; y <= 2; y++) {
+                    BlockPos c = origin.offset(x, y, z);
+                    double d = c.distSqr(p.blockPosition());
+                    if (d < bd && d > 4 && !tried.contains(c) && siteCell(mc, c, true)) { bd = d; aim = c; }
+                }
+                if (aim == null) return false;
+                aimT = 0;
+            }
+            if (aimT == 0 || (!GatherWalk.walking() && aimT % 40 == 0)) GatherWalk.walkNear(aim, 2);
+            boolean there = p.getEyePosition().distanceTo(Vec3.atCenterOf(aim)) <= 3.5 && !p.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(aim));
+            if (++aimT > 1 && there || aimT > 20 * 15) { GatherWalk.cancel(); tried.add(aim); aim = null; }
+            return true;
+        }
 
         @Override String tick(Minecraft mc) {
             LocalPlayer p = mc.player;
@@ -1921,9 +3100,11 @@ public final class GatherRun {
                 }
                 case "place" -> {
                     if (placed >= need) { depotGoal = null; return OK; }
-                    spot = placeSpot(mc, true);
+                    spot = aim == null ? placeSpot(mc, true) : null;
                     if (spot == null) {
-                        if (placed > 0) { depotGoal = null; return OK; }
+                        if (DEPOT_MORE && elsewhere(mc)) return null;
+                        if (placed > 0) { note("  only " + placed + " of " + need + " chests could be put down at the site"); depotGoal = null; return OK; }
+                        if (DEPOT_MORE && dropDepot("no room for a chest by the build site")) return OK;
                         return "no room for a chest by the build site";
                     }
                     if (!hold(mc, s -> s.is(Items.CHEST))) { if (placed > 0) { depotGoal = null; return OK; } return "no chest carried"; }
@@ -1942,7 +3123,7 @@ public final class GatherRun {
                         b.supply = true;
                         b.read = true;
                         storage.boxes.add(b);
-                        if (!mcbc.Driver.supplies.contains(spot)) mcbc.Driver.supplies.add(spot.immutable());
+                        mcbc.SupplyBook.addOwn(spot);
                         placed++;
                         note("  a chest for the loads at " + spot.toShortString() + " (a supply container now)");
                         sub = "place";
@@ -1991,6 +3172,12 @@ public final class GatherRun {
         /** The items that count (more than one when any kind will do: any log). */
         final List<Item> items = new ArrayList<>();
         final List<Block> blocks = new ArrayList<>();
+        /** The blocks the tree scan looks for: {@link #blocks}, and for leaves the logs of their trees. */
+        final List<Block> trunkBlocks = new ArrayList<>();
+        /** Leaves ({@link Sources#SHEARED}): the one being sheared from where the bot stands. */
+        final boolean sheared;
+        BlockPos shearPos;
+        int shearT;
         /** What is looked for, in notes: the block ("oak_log"), or "any_log". */
         final String what;
         int target, best, lastGain, retries, idle, refusedAt, leaveT, way;
@@ -2002,6 +3189,8 @@ public final class GatherRun {
         /** The lowest it has stood in this step: digging down to a deep ore counts as getting somewhere. */
         int lowestY = Integer.MAX_VALUE;
         String sub;
+        /** The farm it walks away from; null: the base. */
+        mcb.gather.Farm leaving;
         java.util.Set<BlockPos> never;
         private int zoneRefusals;
         int[] spot;
@@ -2024,38 +3213,57 @@ public final class GatherRun {
         BlockPos arrived;
         /** Webs to cut (-Dmcbc.webs=on): looked up like the trees, but deep down. */
         final boolean web;
+        /** Hay bales to take (unless -Dmcbc.hay=off): looked up like the trees, in villages. */
+        final boolean hay;
         double anchorX = Double.NaN, anchorZ;
+        /** The fastest carried tool, that the planner counts on (only with {@link Planner#digSpeeds}); null: none, too small a dig for it, or the switch is off. */
+        String with;
 
         GatherAction(Step.Gather g) {
             this.g = g;
             this.what = g.anyKind() ? g.label() : g.source().blocks().get(0);
             this.web = mcb.gather.Sources.web(g.source());
+            this.hay = mcb.gather.Sources.hay(g.source());
             for (String i : g.anyOf()) { Item it = GameFacts.item(i); if (it != Items.AIR) items.add(it); }
             for (String b : g.source().blocks()) { Block bl = GameFacts.block(b); if (bl != null) blocks.add(bl); }
+            sheared = Sources.SHEARED.contains(g.source().item());
+            if (!sheared) trunkBlocks.addAll(blocks);
+            else for (String b : g.source().blocks()) { String log = Sources.trunkOf(b); if (log != null) trunkBlocks.add(GameFacts.block(log)); }
         }
 
         /** A column outside the base: towards the build site if that is outside, else away from the base's middle. */
-        int[] leaveSpot(Minecraft mc) {
-            if (storage == null) {   // (no base known: it was the half-built box that was refused)
+        int[] leaveSpot(Minecraft mc) { return leaveSpot(mc, escapes); }
+
+        /** {@code escapes}: a quarter turn and 24 blocks farther for each. */
+        int[] leaveSpot(Minecraft mc, int escapes) {
+            if (storage == null && leaving == null) {   // (no base known: it was the half-built box that was refused)
                 double dx = mc.player.getX() - origin.getX() - schem.sx / 2.0, dz = mc.player.getZ() - origin.getZ() - schem.sz / 2.0, len = Math.max(1, Math.sqrt(dx * dx + dz * dz));
                 return new int[] {(int) Math.round(mc.player.getX() + dx / len * 24), (int) Math.round(mc.player.getZ() + dz / len * 24)};
             }
-            double cx = (storage.x0 + storage.x1) / 2.0, cz = (storage.z0 + storage.z1) / 2.0;
+            int x0 = leaving == null ? storage.x0 : leaving.x0(), x1 = leaving == null ? storage.x1 : leaving.x1();
+            int z0 = leaving == null ? storage.z0 : leaving.z0(), z1 = leaving == null ? storage.z1 : leaving.z1();
+            double cx = (x0 + x1) / 2.0, cz = (z0 + z1) / 2.0;
             double dx, dz;
-            if (!storage.inBase(home.getX(), home.getZ(), 8)) { dx = home.getX() - cx; dz = home.getZ() - cz; }
+            if (!within(home.getX(), home.getY(), home.getZ())) { dx = home.getX() - cx; dz = home.getZ() - cz; }
             else { dx = mc.player.getX() - cx; dz = mc.player.getZ() - cz; }
             double len = Math.sqrt(dx * dx + dz * dz);
             if (len < 1) { dx = 1; dz = 0; len = 1; }
             dx /= len; dz /= len;
             for (int i = 0; i < escapes; i++) { double t0 = dx; dx = -dz; dz = t0; }   // a quarter turn per escape
-            double half = Math.max(storage.x1 - storage.x0, storage.z1 - storage.z0) / 2.0;
+            double half = Math.max(x1 - x0, z1 - z0) / 2.0;
             double dist = half * 1.42 + 16 + 24 * escapes;
             return new int[] {(int) Math.round(cx + dx * dist), (int) Math.round(cz + dz * dist)};
+        }
+
+        /** Within 8 of the area being left: the farm {@link #leaving}, else the base (sideways). */
+        private boolean within(int x, int y, int z) {
+            return leaving != null ? leaving.near(x, y, z, 8) : storage.inBase(x, z, 8);
         }
 
         @Override String tick(Minecraft mc) {
             String r = step(mc);
             if (r != null || locating || seeding || "leave".equals(sub)) letGo(mc);   // (something else has the bot now)
+            if (r != null && shearPos != null) stopShearing(mc);
             return r;
         }
 
@@ -2072,20 +3280,26 @@ public final class GatherRun {
             }
             if (sub.equals("leave")) {
                 phase = "walking out of the base to gather " + g.label();
-                boolean out = (storage == null || !storage.inBase(p.getX(), p.getY(), p.getZ(), 8)) && (escapes == 0 || Math.abs(p.getX() - spot[0]) + Math.abs(p.getZ() - spot[1]) < 12);
+                boolean in = leaving != null ? within(p.getBlockX(), p.getBlockY(), p.getBlockZ()) : storage != null && storage.inBase(p.getX(), p.getY(), p.getZ(), 8);
+                boolean out = !in && (escapes == 0 || Math.abs(p.getX() - spot[0]) + Math.abs(p.getZ() - spot[1]) < 12);
                 if (out) { GatherWalk.cancel(); sub = "mine"; t = 0; return null; }
                 if (leaveT++ == 0 || (!GatherWalk.walking() && leaveT % 40 == 0)) GatherWalk.walkXZ(spot[0], spot[1]);
                 if (leaveT > 20 * 120) return "could not walk out of the base";
                 return null;
             }
+            // leaves: shears on the hotbar, not in its last slot (Baritone swaps throwaway blocks into that one)
+            if (sheared && t > 0 && t % 20 == 0) shearsToHotbar(mc);
             if (t++ == 0) {
-                toolToHotbar(mc, g.source().tools());
+                if (sheared) shearsToHotbar(mc); else toolToHotbar(mc, g.source().tools());
                 offHotbar(mc, mcb.gather.Sources.wrongTools(g.source()));
+                if (facts != null && facts.planner.digSpeeds != null) with = facts.planner.digSpeeds.worthHolding(g.source(), g.count(), carried(p).keySet());
+                stashSpoilers(mc, g.source());
                 refusedAt = BaseGuard.refused();
                 lastGain = t;
                 never = watch != null ? watch.never() : baseBlocks(mc);
                 if (watch == null && !OwnWalk.placedCells().isEmpty()) { never = new java.util.HashSet<>(never); never.addAll(OwnWalk.placedCells()); }   // (own walker: its pillars and bridges stay; mined back they are put down again on the next way home, a loop)
                 if (restocking) never.addAll(builtBlocks(mc));
+                if (sheared && watch == null) leaveBoxLeaves(mc, never);
                 int base = watch != null ? 0 : never.size();
                 int wet = underWater(mc, never);
                 if (wet > 0) note("  " + wet + " " + g.source().blocks().get(0) + " under water left out of mining (Baritone does not mine it there)");
@@ -2096,6 +3310,8 @@ public final class GatherRun {
                 return null;
             }
             if (now >= target) { GatherWalk.cancel(); return OK; }
+            if (bulk != null && now > target - g.count() && bulk.full(p)) { GatherWalk.cancel(); note("  inventory full: stopping at " + now + " " + what); return OK; }
+            if (DEPOT_GATHER && bulk == null && bagFull(mc, 1)) { GatherWalk.cancel(); return OK; }   // (the next round takes it to the site, then goes on)
             // the tool broke: Baritone goes on mining the stone with a bare hand, which drops nothing, and the step
             // never ends (the planner only makes the next tool between steps): end it, the next plan makes the tool
             if (!g.source().tools().isEmpty() && !carriesAny(p, g.source().tools())) {
@@ -2103,6 +3319,15 @@ public final class GatherRun {
                 note("  no " + String.join("/", g.source().tools().subList(0, Math.min(2, g.source().tools().size()))) + (g.source().tools().size() > 2 ? "/..." : "") + " left (it broke): the plan makes one, then goes on with " + what);
                 return OK;
             }
+            // the last fast tool broke: not the rest of a big dig with a slower one or by hand, the next plan weighs a new one
+            if (with != null && count(p, GameFacts.item(with)) == 0) {
+                GatherWalk.cancel();
+                note("  the " + with + " broke: planning the rest of the " + what + " again");
+                return OK;
+            }
+            // Baritone takes axes and shovels from the hotbar only. The own miner, the own walker and handMine take theirs from the whole
+            // inventory, when they begin a block: no swap while one of them has the bot, it could take the tool out of the hand
+            if (with != null && t % 20 == 2 && handPos == null && !OwnMine.active() && !GatherWalk.walking() && GatherBaritone.mining()) keepOnHotbar(mc, with);
             if (now > best) { best = now; lastGain = t; arrived = null; }   // (the trunk it stands at gave logs)
             // (deep ores) 120 blocks of shaft or staircase take 2-5 minutes with no item: a new depth counts as a gain
             boolean deep = mcb.gather.Sources.DEEP.contains(g.source().item()) || mcb.gather.Sources.CAVE.contains(g.source().item()) || mcb.gather.Sources.web(g.source());
@@ -2136,8 +3361,11 @@ public final class GatherRun {
                     return null;
                 }
                 escapes++;
-                note("  Baritone went for the base's own " + mc.level.getBlockState(BaseGuard.lastRefused()).getBlock().getName().getString() + " at " + BaseGuard.lastRefused().toShortString() + " (refused); going further out");
-                if (escapes > 3) return "Baritone keeps going for the base's own blocks";
+                BlockPos no = BaseGuard.lastRefused();
+                leaving = BaseGuard.farmNear(no, 0);
+                String whose = leaving == null ? "the base's own" : "the farm " + leaving.name() + "'s";
+                note("  Baritone went for " + whose + " " + mc.level.getBlockState(no).getBlock().getName().getString() + " at " + no.toShortString() + " (refused); going further out");
+                if (escapes > 3) return "Baritone keeps going for " + whose + " blocks";
                 sub = "leave";
                 spot = leaveSpot(mc);
                 leaveT = 0;
@@ -2145,6 +3373,7 @@ public final class GatherRun {
             }
             // where it has been: "not moving" = less than 3 blocks sideways in the time asked about
             if (Double.isNaN(anchorX) || Math.abs(p.getX() - anchorX) + Math.abs(p.getZ() - anchorZ) > 3) { anchorX = p.getX(); anchorZ = p.getZ(); movedT = t; }
+            if (shearInReach(mc)) { idle = 0; return null; }
             if (locateStep(mc)) return null;
             if (seedStep(mc)) return null;
             if (pickUp(mc)) return null;
@@ -2157,7 +3386,19 @@ public final class GatherRun {
                     // and the seed map - asked only after 45 s with none in sight - never came, as this round ends
                     // first; thrice, then the run ended) Baritone found none: the seed map now, even with some in sight
                     if (retries >= 4 && !seedDone && !seeding && SeedMap.knows(mc, g.source().blocks())) { seedForce = true; idle = 0; retries = 0; return null; }
-                    if (++retries > 4) return best > target - g.count() ? OK : "Baritone found no " + what + " to mine";
+                    if (++retries > 4) {
+                        if (best > target - g.count()) return OK;
+                        // the way out of the base led to land with none of it to be found (Baritone looks at the nearest
+                        // ones first, and those are the base's): out again another way, before the run gives up
+                        if (watch != null || storage == null || !storage.hasBase || never == null || never.isEmpty() || escapes >= 3) return "Baritone found no " + what + " to mine";
+                        escapes++;
+                        note("  no " + what + " found out here; leaving the base another way");
+                        letGo(mc);
+                        sub = "leave";
+                        spot = leaveSpot(mc);
+                        leaveT = retries = idle = 0;
+                        return null;
+                    }
                     idle = 0;
                     GatherMine.mine(blocks, never == null ? java.util.Set.of() : never);
                 }
@@ -2205,7 +3446,7 @@ public final class GatherRun {
          */
         boolean locateStep(Minecraft mc) {
             if (!locating) {
-                if (t % 20 != 2 || scans >= 4 || !TreeScan.available(mc, blocks)) return false;
+                if (t % 20 != 2 || scans >= 4 || !TreeScan.available(mc, trunkBlocks)) return false;
                 String why = null;
                 if (t == 2 && inSight(mc, 32) == null) why = "no " + what + " in sight";
                 else if (t - lastGain > 20 * 40 && t - movedT > 20 * 20) why = "no " + what + " for " + (t - lastGain) / 20 + " s and not moving";
@@ -2233,8 +3474,8 @@ public final class GatherRun {
                 }
                 lastGain += scanCredit();
                 try { trunks = treeQ.join(); } catch (RuntimeException e) { trunks = List.of(); note("  tree scan failed: " + e); }
-                String kind = web ? "place" : "trunk";
-                note("  tree scan: " + (trunks.isEmpty() ? "no " + what + " " + kind + (web ? " under land in the " + TreeScan.MAX_CHUNKS + " nearest chunks" : " within " + TreeScan.RADIUS + " blocks") : trunks.size() + " " + kind + "s, nearest " + trunks.get(0)));
+                String kind = web || hay ? "place" : "trunk";
+                note("  tree scan: " + (trunks.isEmpty() ? "no " + what + " " + kind + (web ? " under land in the " + TreeScan.MAX_CHUNKS + " nearest chunks" : hay ? " in " + TreeScan.MAX_CHUNKS + " chunks, villages first" : " within " + TreeScan.RADIUS + " blocks") : trunks.size() + " " + kind + "s, nearest " + trunks.get(0)));
                 if (trunks.isEmpty()) { scans = 99; return endLocate(); }
             }
             TreeScan.Trunk tr = trunkIdx >= 0 ? trunks.get(trunkIdx) : null;
@@ -2274,7 +3515,7 @@ public final class GatherRun {
                 trunkBest = Math.sqrt(Math.pow(p.getX() - tr.pos().getX(), 2) + Math.pow(p.getZ() - tr.pos().getZ(), 2));
                 trunkLimit = 20 * (45 + (int) Math.sqrt(Math.pow(p.getX() - tr.pos().getX(), 2) + Math.pow(p.getZ() - tr.pos().getZ(), 2)) / 2 + (web ? 3 * Math.abs(p.getBlockY() - tr.pos().getY()) : 0));   // (a web: time to dig down to it)
                 note("  walking to the " + what + " trunk " + tr);
-                phase = "walking to a " + (web ? "mineshaft" : "tree") + " for " + g.label();
+                phase = "walking to a " + (web ? "mineshaft" : hay ? "village" : "tree") + " for " + g.label();
                 GatherWalk.getTo(tr.pos());
                 return true;
             }
@@ -2296,7 +3537,7 @@ public final class GatherRun {
         }
 
         boolean startLocate(Minecraft mc, String why) {
-            if (locating || scans >= 4 || !TreeScan.available(mc, blocks)) return false;
+            if (locating || scans >= 4 || !TreeScan.available(mc, trunkBlocks)) return false;
             scans++;
             locating = true;
             // looking again after standing at a trunk with no log to show for it: that tree (and its neighbours) is out of reach
@@ -2304,17 +3545,18 @@ public final class GatherRun {
             // stuck where it stands (in water, in a pit) with logs in reach that Baritone cannot get: the trees here are out of reach
             if (why.contains("not moving")) unreachable.add(mc.player.blockPosition());
             List<BlockPos> far = new ArrayList<>(unreachable);
+            List<mcb.gather.Farm> farms = FarmStore.kept();
             trunks = null;
             trunkIdx = -1;
             scanWait = 0;
             scanAt = System.nanoTime();
             scanGame = mcbc.GameTime.ms();
             GatherWalk.cancel();
-            treeQ = TreeScan.find(mc, blocks, mc.player.blockPosition(), tried,
-                q -> storage != null && storage.hasBase && storage.inBase(q.getX(), q.getZ(), 4) || chestNear(q)
+            treeQ = TreeScan.find(mc, trunkBlocks, mc.player.blockPosition(), tried,
+                q -> storage != null && storage.hasBase && storage.inBase(q.getX(), q.getZ(), 4) || chestNear(q) || mcb.gather.Farm.at(farms, q.getX(), q.getY(), q.getZ()) != null
                     || far.stream().anyMatch(u -> Math.abs(u.getX() - q.getX()) + Math.abs(u.getZ() - q.getZ()) <= 16));
-            note("  " + why + ": looking for " + (web ? "webs" : "trees") + " in the world (scan " + scans + ")");
-            phase = "looking for " + (web ? "webs" : "trees") + " for " + g.label();
+            note("  " + why + ": looking for " + (web ? "webs" : hay ? "hay" : "trees") + " in the world (scan " + scans + ")");
+            phase = "looking for " + (web ? "webs" : hay ? "hay" : "trees") + " for " + g.label();
             return true;
         }
 
@@ -2395,7 +3637,7 @@ public final class GatherRun {
             BlockPos best = null; double bd = (double) r * r;
             for (BlockPos q : BlockPos.betweenClosed(e.offset(-r, -4, -r), e.offset(r, 6, r))) {
                 if (!blocks.contains(mc.level.getBlockState(q).getBlock()) || (never != null && never.contains(q))) continue;
-                if (storage != null && storage.inBase(q.getX(), q.getZ(), 0)) continue;
+                if (storage != null && storage.inBase(q.getX(), q.getZ(), 0) || BaseGuard.farmNear(q, 0) != null) continue;
                 double d = net.minecraft.world.phys.Vec3.atCenterOf(q).distanceToSqr(eye);
                 if (d < bd) { best = q.immutable(); bd = d; }
             }
@@ -2409,7 +3651,7 @@ public final class GatherRun {
             BlockPos e = BlockPos.containing(eye);
             BlockPos best = null; double bd = 4.5 * 4.5;
             for (BlockPos q : BlockPos.betweenClosed(e.offset(-4, -4, -4), e.offset(4, 4, 4))) {
-                if (!blocks.contains(mc.level.getBlockState(q).getBlock()) || (never != null && never.contains(q))) continue;
+                if (!blocks.contains(mc.level.getBlockState(q).getBlock()) || (never != null && never.contains(q)) || BaseGuard.farmNear(q, 0) != null) continue;
                 net.minecraft.world.phys.Vec3 c = net.minecraft.world.phys.Vec3.atCenterOf(q);
                 double d = c.distanceToSqr(eye);
                 if (d >= bd) continue;
@@ -2425,7 +3667,7 @@ public final class GatherRun {
          * what a block surely drops. Ten seconds for each, then back to mining.
          */
         boolean pickUp(Minecraft mc) {
-            if (handPos != null || !mcb.gather.Sources.CHANCE.contains(g.source().item())) return false;
+            if (handPos != null || !sheared && !mcb.gather.Sources.CHANCE.contains(g.source().item())) return false;
             if (drop == null) {
                 if (t % 20 != 10) return false;
                 double bd = Double.MAX_VALUE;
@@ -2433,7 +3675,7 @@ public final class GatherRun {
                     double d = e.distanceToSqr(mc.player);
                     // (one still falling out of the canopy would put the goal in mid-air: wait for it to land)
                     if (d < bd && (e.onGround() || e.isInWater()) && !dropsLeft.contains(e.getId()) && items.contains(e.getItem().getItem())
-                        && (storage == null || !storage.inBase(e.getX(), e.getZ(), 0))) { drop = e; bd = d; }
+                        && (storage == null || !storage.inBase(e.getX(), e.getZ(), 0)) && BaseGuard.farmNear(e.blockPosition(), 0) == null) { drop = e; bd = d; }
                 }
                 if (drop == null) return false;
                 GatherWalk.cancel();   // (the own miner too)
@@ -2455,6 +3697,53 @@ public final class GatherRun {
                 GatherBaritone.walkNear(dropAim, 0);
             }
             return true;
+        }
+
+        /**
+         * True while it shears a wanted leaf in reach from where it stands. Leaves hang in the canopy, where Baritone finds
+         * no path to stand in or under them (it blacklists one after the other without moving): it, or the own miner,
+         * only has to bring the bot to a tree. In reach and nothing solid between ({@link #reachableWanted}).
+         */
+        boolean shearInReach(Minecraft mc) {
+            if (!sheared || handPos != null || drop != null || locating || seeding) return false;   // (a walk to a tree or a biome is not broken off)
+            LocalPlayer p = mc.player;
+            if (shearPos != null && (!blocks.contains(mc.level.getBlockState(shearPos).getBlock()) || shearT > 40)) {
+                // (broken: the next one at once. Not broken in 2 s: left alone for the rest of the step)
+                if (blocks.contains(mc.level.getBlockState(shearPos).getBlock())) {
+                    if (never == null) never = new HashSet<>();
+                    never.add(shearPos);
+                }
+                mc.gameMode.stopDestroyBlock();
+                shearPos = reachableWanted(mc);
+                shearT = 0;
+                if (shearPos == null) { GatherMine.mine(blocks, never == null ? java.util.Set.of() : never); return false; }
+            }
+            if (shearPos == null) {
+                if (t % 5 != 0 || !(p.onGround() || p.isInWater()) || !carriesAny(p, g.source().tools())) return false;
+                shearPos = reachableWanted(mc);
+                if (shearPos == null) return false;
+                GatherWalk.cancel();
+                shearT = 0;
+            }
+            shearT++;
+            if (!hold(mc, st -> st.is(Items.SHEARS))) { shearsToHotbar(mc); return true; }
+            Vec3 c = Vec3.atCenterOf(shearPos);
+            lookAt(p, c);
+            mc.gameMode.continueDestroyBlock(shearPos, facing(p, shearPos));
+            p.swing(InteractionHand.MAIN_HAND);
+            return true;
+        }
+
+        /** A leaves build begun before has leaves standing in its box: not gathered back. */
+        void leaveBoxLeaves(Minecraft mc, Set<BlockPos> out) {
+            if (schem == null) return;
+            for (BlockPos q : BlockPos.betweenClosed(origin, origin.offset(schem.sx - 1, schem.sy - 1, schem.sz - 1)))
+                if (blocks.contains(mc.level.getBlockState(q).getBlock())) out.add(q.immutable());
+        }
+
+        void stopShearing(Minecraft mc) {
+            mc.gameMode.stopDestroyBlock();
+            shearPos = null;
         }
 
         /** True while the seed map is in charge (looking places up or walking to one); false = Baritone mines. */
@@ -2546,10 +3835,18 @@ public final class GatherRun {
         /** Never to be mined: the base's own blocks, and sand and the like under water (see {@link #underWater}). */
         boolean leftOut(Minecraft mc, BlockPos q) {
             if (never != null && never.contains(q) || chestNear(q)) return true;
+            if (BaseGuard.farmNear(q, 0) != null) return true;
             if (storage != null && storage.hasBase && q.getX() >= storage.x0 && q.getX() <= storage.x1 && q.getZ() >= storage.z0
                 && q.getZ() <= storage.z1 && q.getY() >= storage.yLo && q.getY() <= storage.yHi) return true;
             return mc.level.getBlockState(q).getBlock() instanceof net.minecraft.world.level.block.FallingBlock
-                && mc.level.getFluidState(q.above()).is(net.minecraft.tags.FluidTags.WATER);
+                && wetOnTop(mc.level, q);
+        }
+
+        /** Water on the block, or (SAND_COLUMN) on the pile of falling blocks it lies in: sand three deep under a lake is under water too. */
+        static boolean wetOnTop(net.minecraft.world.level.BlockGetter level, BlockPos q) {
+            BlockPos.MutableBlockPos a = new BlockPos.MutableBlockPos(q.getX(), q.getY() + 1, q.getZ());
+            while (SAND_COLUMN && level.getBlockState(a).getBlock() instanceof net.minecraft.world.level.block.FallingBlock) a.move(0, 1, 0);
+            return level.getFluidState(a).is(net.minecraft.tags.FluidTags.WATER);
         }
 
         /** The nearest of the source blocks it may take (not {@link #leftOut}) within r sideways (y -12..+24; cave plants: from the world's bottom), or null. */
@@ -2590,7 +3887,7 @@ public final class GatherRun {
 
         @Override boolean wayOut() { return "leave".equals(sub); }
 
-        /** The blocks of this kind in the base (around its containers' heights): never mined. */
+        /** The blocks of this kind in the base (around its containers' heights) and in the named farms: never mined. */
         /**
          * Falling blocks (sand, gravel) with water right above them within 48 blocks: added to {@code out}, so Baritone
          * looks past them. It does not mine them there: failing runs started the sand round with the nearest
@@ -2602,12 +3899,12 @@ public final class GatherRun {
             for (Block b : blocks) if (b instanceof net.minecraft.world.level.block.FallingBlock) falling = true;
             if (!falling) return 0;
             BlockPos p = mc.player.blockPosition();
-            BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos(), a = new BlockPos.MutableBlockPos();
+            BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
             int n = 0;
             for (int x = -48; x <= 48; x++) for (int z = -48; z <= 48; z++) for (int y = -24; y <= 24; y++) {
                 q.set(p.getX() + x, p.getY() + y, p.getZ() + z);
                 if (!blocks.contains(mc.level.getBlockState(q).getBlock())) continue;
-                if (mc.level.getFluidState(a.set(q.getX(), q.getY() + 1, q.getZ())).is(net.minecraft.tags.FluidTags.WATER) && out.add(q.immutable())) n++;
+                if (wetOnTop(mc.level, q) && out.add(q.immutable())) n++;
             }
             return n;
         }
@@ -2623,6 +3920,9 @@ public final class GatherRun {
         java.util.Set<BlockPos> baseBlocks(Minecraft mc) {
             java.util.Set<BlockPos> out = new HashSet<>();
             Set<Block> kinds = new HashSet<>(blocks);
+            for (mcb.gather.Farm f : FarmStore.kept())
+                for (BlockPos fq : BlockPos.betweenClosed(f.x0(), f.y0(), f.z0(), f.x1(), f.y1(), f.z1()))
+                    if (kinds.contains(mc.level.getBlockState(fq).getBlock())) out.add(fq.immutable());
             BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
             for (var e : zoneBlocks.entrySet()) if (kinds.contains(e.getValue())) out.add(e.getKey());
             if (storage == null || !storage.hasBase) return out;
@@ -2649,12 +3949,14 @@ public final class GatherRun {
 
         StationAction(Block station) { this.station = station; }
 
+        BlockPos find(Minecraft mc) { return findStation(mc, station, STATION_R); }
+
         /** Null while getting the station open; OK once open; else a failure. */
         String open(Minecraft mc) {
             LocalPlayer p = mc.player;
             switch (sub) {
                 case "find" -> {
-                    pos = findStation(mc, station, STATION_R);
+                    pos = find(mc);
                     if (pos == null) {
                         BlockPos spot = placeSpot(mc, false);
                         if (spot == null && digs < 3 && (digPos = digSpot(mc)) != null) {
@@ -2774,7 +4076,10 @@ public final class GatherRun {
                 }
                 case "walk" -> {
                     if (inReach(p, pos)) { GatherWalk.cancel(); sub = "open"; phaseT = 0; return null; }
-                    if (walkT++ == 0 || !GatherWalk.walking()) GatherWalk.walkInReach(pos);
+                    // the own walker counts up to 2.5 sideways and 3 up or down as arrived: on a ledge over the station that is out of reach, and it
+                    // was sent to the same goal for 40 s (seen: 550 times). Once there and still out of reach: right up to it
+                    boolean over = OwnWalk.ON && walkT > 0 && Math.hypot(pos.getX() + 0.5 - p.getX(), pos.getZ() + 0.5 - p.getZ()) < 3.5 && Math.abs(p.getY() - pos.getY()) < 3.5;
+                    if (walkT++ == 0 || !GatherWalk.walking()) { if (over) GatherWalk.walkNear(pos, 1); else GatherWalk.walkInReach(pos); }
                     if (walkT > 20 * 40) {
                         // (seen: the same table across swamp water, three rounds in a row, then the run ended) not
                         // this one again: the next plan sees no station near and makes and puts down a new one
@@ -2811,6 +4116,98 @@ public final class GatherRun {
             if ("jump".equals(sub)) mc.options.keyJump.setDown(false);
             if (mc.player != null && mc.player.containerMenu != mc.player.inventoryMenu) mc.player.closeContainer();
         }
+    }
+
+    /**
+     * (unless -Dmcbc.carve=off) Sets a pumpkin down outside the base, cuts it with the shears and gathers it, one after the other. Setting it down and
+     * walking to it is {@link StationAction#open}, breaking it and picking it up a {@link GatherAction} of its own.
+     */
+    private final class CarveAction extends StationAction {
+        final Step.Craft c;
+        int done, cutT = -1, leaveT;
+        /** Where it walks to, out of the base (null: it does not), and how many quarter turns from the first way out. */
+        int[] out;
+        int turns;
+        GatherAction mine;
+
+        CarveAction(Step.Craft c) { super(Blocks.PUMPKIN); this.c = c; }
+
+        private GatherAction gather() {
+            return new GatherAction(new Step.Gather(c.recipe().output(), 1, new mcb.gather.Source(c.recipe().output(), List.of(c.recipe().output()), List.of(), 1)));
+        }
+
+        private int[] wayOutOfBase(Minecraft mc) {
+            return gather().leaveSpot(mc, escapes + turns);
+        }
+
+        /** Out of the base another way, a quarter turn on; false: all four tried. */
+        private boolean turn(Minecraft mc) {
+            if (turns >= 3) return false;
+            turns++;
+            sub = "find";
+            leaveT = 0;
+            out = wayOutOfBase(mc);
+            note("  no place to cut a pumpkin: another way out of the base, to " + out[0] + " " + out[1]);
+            return true;
+        }
+
+        @Override boolean isOpen(AbstractContainerMenu m) { return false; }
+
+        @Override String tick(Minecraft mc) {
+            t++;
+            LocalPlayer p = mc.player;
+            if (mine != null) {
+                String r = mine.tick(mc);
+                if (r == null || !r.equals(OK)) return r;
+                mine.letGo(mc);
+                mine = null;
+                cutT = -1;
+                sub = "find";
+                return ++done >= c.times() ? OK : null;
+            }
+            // (in the base the guard lets nothing be broken: the pumpkin would stay there)
+            boolean in = storage != null && storage.hasBase && storage.inBase(p.getX(), p.getY(), p.getZ(), 8);
+            if (cutT < 0 && sub.equals("find") && (in || out != null)) {
+                if (out == null) out = wayOutOfBase(mc);
+                boolean there = Math.abs(p.getX() - out[0]) + Math.abs(p.getZ() - out[1]) < 12;
+                if (in || turns > 0 && !there && (t % 10 != 0 || placeSpot(mc, false) == null)) {
+                    if (leaveT % 100 == 0 || leaveT % 20 == 0 && !GatherWalk.walking()) GatherWalk.walkXZ(out[0], out[1]);
+                    if (++leaveT <= 20 * 60) return null;
+                    return turn(mc) ? null : "could not walk out of the base to cut a pumpkin";
+                }
+                GatherWalk.cancel();
+                out = null;
+                leaveT = 0;
+            }
+            if (cutT < 0) {
+                if (!sub.equals("open")) {
+                    if (storage != null && storage.hasBase) roamed = true;   // (not back home: that is in the base)
+                    String r = open(mc);
+                    // (seen: the way out ended in the sea, thrice the same) no ground here: another way out of the base
+                    return OK.equals(r) || r != null && r.startsWith("no room") && storage != null && storage.hasBase && turn(mc) ? null : r;
+                }
+                cutT = 0;
+            }
+            BlockState s = mc.level.getBlockState(pos);
+            if (s.is(Blocks.CARVED_PUMPKIN)) { placedStations.remove(pos); mine = gather(); return null; }
+            if (!s.is(station)) { cutT = -1; sub = "find"; return null; }   // (gone: another one)
+            if (!hold(mc, st -> st.is(Items.SHEARS))) return "no shears carried";
+            if (cutT++ == 2) useOn(mc, pos, facing(p, pos));   // (the swap onto the hotbar reaches the server first)
+            return cutT > OPEN_WAIT + Answers.LATE ? "the pumpkin was not cut" : null;
+        }
+
+        @Override void stop(Minecraft mc) {
+            if (mine != null) mine.stop(mc);
+            super.stop(mc);
+        }
+
+        @Override void letGo(Minecraft mc) { if (mine != null) mine.letGo(mc); }
+
+        @Override boolean breakInBase() { return mine != null && mine.breakInBase(); }
+
+        @Override boolean wayOut() { return out != null || mine != null && mine.wayOut(); }
+
+        @Override public String toString() { return "cutting " + c.recipe().output() + " x" + c.times(); }
     }
 
     /** Crafts in the 2x2 grid (no screen needed: the inventory's menu is always there) or at a crafting table. */
@@ -2876,7 +4273,7 @@ public final class GatherRun {
     }
 
     /** Puts the input and fuel in a furnace, waits, takes the output. */
-    private final class SmeltAction extends StationAction {
+    private class SmeltAction extends StationAction {
         final Step.Smelt s;
         final Ingredient input;
         final Item fuel, output;
@@ -2905,18 +4302,18 @@ public final class GatherRun {
             super.stop(mc);
         }
 
-        private int settle;
+        int settle;
 
         /** What is still in the furnace (fuel beyond a load of 64, a stopped smelt's input) back into the bag: the plan counts only what is
          *  carried and would get it again. With a full bag it stays. */
-        private void empty(Minecraft mc) {
+        void empty(Minecraft mc) {
             if (!loaded || mc.player == null || !(mc.player.containerMenu instanceof AbstractFurnaceMenu menu)) return;
             MenuWork.empty(new Leaving(new Clicks(mc, menu), new int[] {0, 0, 0}));
             if (borrowed.containsKey(pos)) borrowed.put(pos, menu.getSlot(1).getItem().copy());
             mc.player.closeContainer();
         }
 
-        private String work(Minecraft mc) {
+        String work(Minecraft mc) {
             t++;
             if (input == null) return "unknown recipe " + s.recipe().id();
             if (!sub.equals("opened")) {
@@ -2928,29 +4325,7 @@ public final class GatherRun {
             if (!(p.containerMenu instanceof AbstractFurnaceMenu menu)) return "the furnace closed";
             if (!loaded) {
                 if (++settle < 4) return null;   // (the contents may arrive after the screen)
-                // a furnace gathering did not put down and that holds something is another player's (or a village's):
-                // take nothing out of it, and make one (findStation passes it by from now on). One it used before may
-                // hold the fuel it left there and still burn; anything more was put there since
-                if (!placedStations.contains(pos)) {
-                    ItemStack left = borrowed.get(pos), f = menu.getSlot(1).getItem();
-                    boolean free = menu.getSlot(0).getItem().isEmpty() && menu.getSlot(2).getItem().isEmpty()
-                        && (left == null ? !menu.isLit() && f.isEmpty() : f.isEmpty() || ItemStack.isSameItem(f, left) && f.getCount() <= left.getCount());
-                    if (!free) {
-                        p.closeContainer();
-                        unreachable.add(pos);
-                        return "the furnace at " + pos.toShortString() + " is in use: left alone (another one next time)";
-                    }
-                    borrowed.put(pos, ItemStack.EMPTY);
-                }
-                loaded = true;
-                // anything else in its slots out first
-                Clicks furnace = new Clicks(mc, menu);
-                java.util.function.IntPredicate goesIn = i -> input.test(menu.slots.get(i).getItem()) && (s.uses().isEmpty() || s.uses().containsKey(furnace.id(i)));
-                for (int i = 0; i < 3; i++) {
-                    ItemStack in = menu.getSlot(i).getItem();
-                    if (!in.isEmpty() && !(i == 0 && goesIn.test(0)) && !(i == 1 && in.is(fuel))) click(mc, menu, i, 0, ContainerInput.QUICK_MOVE);
-                }
-                String r = MenuWork.load(new Leaving(furnace, new int[] {0, 0, 0}), goesIn, i -> menu.slots.get(i).getItem().is(fuel), s.times(), s.fuelCount());
+                String r = put(mc, menu, s.times(), s.fuelCount());
                 if (r != null) return r;
                 target = count(p, output) + s.times();
                 best = 0;
@@ -2972,7 +4347,151 @@ public final class GatherRun {
             return null;
         }
 
+        /** The open furnace takes {@code items} and their fuel; a failure when it is another's or does not take them. */
+        String put(Minecraft mc, AbstractFurnaceMenu menu, int items, int fuelCount) {
+            LocalPlayer p = mc.player;
+            // a furnace gathering did not put down and that holds something is another player's (or a village's):
+            // take nothing out of it, and make one (findStation passes it by from now on). One it used before may
+            // hold the fuel it left there and still burn; anything more was put there since
+            if (!placedStations.contains(pos)) {
+                ItemStack left = borrowed.get(pos), f = menu.getSlot(1).getItem();
+                boolean free = menu.getSlot(0).getItem().isEmpty() && menu.getSlot(2).getItem().isEmpty()
+                    && (left == null ? !menu.isLit() && f.isEmpty() : f.isEmpty() || ItemStack.isSameItem(f, left) && f.getCount() <= left.getCount());
+                if (!free) {
+                    p.closeContainer();
+                    unreachable.add(pos);
+                    return "the furnace at " + pos.toShortString() + " is in use: left alone (another one next time)";
+                }
+                borrowed.put(pos, ItemStack.EMPTY);
+            }
+            loaded = true;
+            // anything else in its slots out first
+            Clicks furnace = new Clicks(mc, menu);
+            java.util.function.IntPredicate goesIn = i -> input.test(menu.slots.get(i).getItem()) && (s.uses().isEmpty() || s.uses().containsKey(furnace.id(i)));
+            for (int i = 0; i < 3; i++) {
+                ItemStack in = menu.getSlot(i).getItem();
+                if (!in.isEmpty() && !(i == 0 && goesIn.test(0)) && !(i == 1 && in.is(fuel))) click(mc, menu, i, 0, ContainerInput.QUICK_MOVE);
+            }
+            return MenuWork.load(new Leaving(furnace, new int[] {0, 0, 0}), goesIn, i -> menu.slots.get(i).getItem().is(fuel), items, fuelCount);
+        }
+
         @Override public String toString() { return "smelting " + s.times() + " " + s.recipe().output(); }
+    }
+
+    /** A smelt over several furnaces that was broken off while they were filled. */
+    private BatchSmeltAction stillSmelting;
+
+    /**
+     * One smelt over several furnaces: each load into a furnace of its own, then round them for the output. A furnace that can't be had or
+     * filled ends the loading; what is in is smelted and the next plan asks for the rest.
+     */
+    private final class BatchSmeltAction extends SmeltAction {
+        /** The furnaces filled and not yet emptied, and the tick each is due. */
+        final List<BlockPos> lit = new ArrayList<>();
+        final List<Integer> due = new ArrayList<>();
+        int next, filled, made;
+        boolean collecting;
+
+        BatchSmeltAction(Step.Smelt s) { super(s); }
+
+        @Override BlockPos find(Minecraft mc) { return findStation(mc, station, STATION_R, lit); }
+
+        @Override String work(Minecraft mc) {
+            t++;
+            if (input == null) return "unknown recipe " + s.recipe().id();
+            if (collecting && sub.equals("wait")) {
+                phase = "smelting " + s.recipe().output() + " " + made + "/" + filled + " (" + lit.size() + " furnaces)";
+                if (t < due.get(0)) return null;
+                pos = lit.get(0);
+                sub = "walk";
+                walkT = 0;
+                phaseT = 0;
+                return null;
+            }
+            if (!sub.equals("opened")) {
+                if (collecting && !mc.level.getBlockState(pos).is(station)) return drop(mc, "the furnace at " + pos.toShortString() + " is gone");
+                String r = open(mc);
+                if (r == null || r.equals(OK)) return null;
+                return collecting ? drop(mc, r) : enough(r);
+            }
+            LocalPlayer p = mc.player;
+            if (!(p.containerMenu instanceof AbstractFurnaceMenu menu)) return collecting ? drop(mc, "the furnace closed") : enough("the furnace closed");
+            if (++settle < 4) return null;   // (the contents may arrive after the screen)
+            if (settle == 4) lastGain = t;
+            if (!collecting) {
+                Step.Smelt.Load load = s.loads().get(next);
+                String r = put(mc, menu, load.items(), load.fuel());
+                if (r != null) { empty(mc); close(mc); loaded = false; return enough(r); }
+                lit.add(pos.immutable());
+                due.add(t + load.items() * s.recipe().ticks());
+                filled += load.items();
+                loaded = false;   // (it stays in: it smelts while the others are filled)
+                p.closeContainer();
+                if (++next < s.loads().size()) { sub = "find"; settle = 0; } else collect();
+                return null;
+            }
+            loaded = true;
+            ItemStack out = menu.getSlot(2).getItem();
+            if (!out.isEmpty()) {
+                int before = count(p, output);
+                click(mc, menu, 2, 0, ContainerInput.QUICK_MOVE);
+                int took = count(p, output) - before;
+                if (took > 0) { made += took; lastGain = t; }
+                return null;
+            }
+            if (menu.getSlot(0).getItem().isEmpty()) {
+                if (++emptyT <= 1 || !AnswerWait.furnaceEmpty(emptyT, Answers.LATE)) return null;
+                empty(mc);   // (fuel left over)
+                return drop(mc, null);
+            }
+            emptyT = 0;
+            if (t - lastGain > 20 * 30) return drop(mc, menu.getSlot(1).getItem().isEmpty() && !menu.isLit() ? "the furnace ran out of fuel" : "the furnace stopped smelting");
+            return null;
+        }
+
+        /** Broken off (mobs, lava, a pause) with furnaces filled: nobody else knows of them, the plan would get all of it again. The next round empties them first. */
+        @Override void stop(Minecraft mc) {
+            super.stop(mc);
+            loaded = false;
+            if (lit.isEmpty()) return;
+            collect();
+            emptyT = 0;
+            lastGain = t;
+            stillSmelting = this;
+        }
+
+        private void close(Minecraft mc) { if (mc.player.containerMenu != mc.player.inventoryMenu) mc.player.closeContainer(); }
+
+        /** No further furnace is to be had: with none filled that is the step's failure. */
+        private String enough(String why) {
+            if (lit.isEmpty()) return why;
+            note("  " + why + ": smelting in " + lit.size() + " furnaces, the rest later");
+            collect();
+            return null;
+        }
+
+        private void collect() {
+            collecting = true;
+            sub = "wait";
+            settle = 0;
+        }
+
+        /** Done with the first furnace ({@code why} null: emptied). The step fails only when nothing at all came out. */
+        private String drop(Minecraft mc, String why) {
+            close(mc);
+            loaded = false;
+            if (why != null) note("  " + why);
+            lit.remove(0);
+            due.remove(0);
+            sub = "wait";
+            settle = 0;
+            emptyT = 0;
+            lastGain = t;
+            if (!lit.isEmpty()) return null;
+            return made > 0 || why == null ? OK : why;
+        }
+
+        @Override public String toString() { return "smelting " + s.times() + " " + s.recipe().output() + " in " + s.loads().size() + " furnaces"; }
     }
 
     /** Empty buckets filled at the nearest water: the exact place from the server (FluidScan), then by foot and hand. */
@@ -3034,6 +4553,8 @@ public final class GatherRun {
     private int refills;
     /** Pools given up (a cell of each). */
     private final List<BlockPos> badPools = new ArrayList<>();
+    private int poolFlights;
+    private final List<BlockPos> blamedLava = new ArrayList<>();
 
     /** Lava pool, water bucket, obsidian: finds a pool (FluidScan), walks there, then does what {@link ObsidianMaker} says. */
     private final class ObsidianAction extends Action {
@@ -3117,11 +4638,25 @@ public final class GatherRun {
             walkLimit = 20 * (120 + 2 * (int) Math.sqrt(near.distSqr(mc.player.blockPosition())));
         }
 
+        /** A flight from lava on the way to the pool: at the second it takes another pool. It went back the way it had come and met the same
+         *  lava again, six times in 24 s, and the run stopped (seen in a build). Lava that has cost a pool already is not the
+         *  next one's fault: the way to it may lead back past it. */
+        void fledOnTheWay(BlockPos from) {
+            if (cells == null || blamedLava.stream().anyMatch(b -> b.distSqr(from) <= 3 * 3) || ++poolFlights < 2) return;
+            blamedLava.add(from);
+            poolFlights = 0;
+            badPools.add(near);
+            lavaPool = null;
+            refills = 0;
+            note("  the lava pool at " + near.toShortString() + " given up: lava or fire on the way to it");
+        }
+
         /** This pool is no good: the next plan looks for another. */
         private String bad(Minecraft mc, String why) {
             badPools.add(near);
             lavaPool = null;
             refills = 0;
+            poolFlights = 0;
             boolean some = count(mc.player, Items.OBSIDIAN) > start;
             note("  the lava pool at " + near.toShortString() + " given up: " + why);
             if (badPools.size() >= 5) return done(mc, "no obsidian from five lava pools");
@@ -3499,9 +5034,13 @@ public final class GatherRun {
                         // a failure that ends, not a loop)
                         if (raise && ++raiseShort >= 2) { noRaise = true; raise = false; home = lowHome; note("  home: the pillar came back short twice; not pillaring again"); }
                         else if (noRaise && ++raiseShort >= 4) return "comes up to the build site short every time (the way up takes the blocks): " + again.steps();
-                        note("short again at the build site: gathering more"); return OK;
+                        note("short again at the build site: gathering more");
+                        if (recover != null) recover.homeShort();
+                        return OK;
                     }
                 }
+                String farm = farmProblem(schem, origin);   // (the builder works without the guard)
+                if (farm != null) return "gathered everything, but the build did not start: " + farm;
                 listPlaced(mc);
                 buildGuard = BaseGuard.active();
                 BaseGuard.clear();
@@ -3514,6 +5053,7 @@ public final class GatherRun {
                     note("back at the build with the missing blocks; the build goes on");
                     return BUILD;
                 }
+                if (backToBuild > 0) BaseGuard.standing(null);   // (the box was kept while it walked back)
                 String r = GatherBridge.startBuild(mc, name, schem, origin, personal, tempLeast, gaps);
                 if (r != null) return "gathered everything, but the build did not start: " + r;
                 buildStartMs = System.currentTimeMillis();
@@ -3554,14 +5094,18 @@ public final class GatherRun {
     private final Map<BlockPos, ItemStack> borrowed = new HashMap<>();
     private static java.lang.ref.WeakReference<Object> stationWorld = new java.lang.ref.WeakReference<>(null);
 
-    BlockPos findStation(Minecraft mc, Block b, int r) {
+    BlockPos findStation(Minecraft mc, Block b, int r) { return findStation(mc, b, r, Set.of()); }
+
+    /** The same, passing by those in {@code skip}. */
+    BlockPos findStation(Minecraft mc, Block b, int r, java.util.Collection<BlockPos> skip) {
         if (stationWorld.get() != mc.level) { stationWorld = new java.lang.ref.WeakReference<>(mc.level); placedStations.clear(); }
         BlockPos p = mc.player.blockPosition();
         BlockPos best = null;
         double bd = Double.MAX_VALUE;
         for (BlockPos q : BlockPos.betweenClosed(p.offset(-r, -8, -r), p.offset(r, 8, r))) {
-            if (!mc.level.getBlockState(q).is(b) || unreachable.contains(q)) continue;
-            if (b != Blocks.CRAFTING_TABLE && (storage != null && storage.inBase(q.getX(), q.getZ(), 0) || chestNear(q)) && !placedStations.contains(q)) continue;
+            if (!mc.level.getBlockState(q).is(b) || unreachable.contains(q) || skip.contains(q)) continue;
+            if (b == Blocks.PUMPKIN && !placedStations.contains(q)) continue;   // (one that grew there is gathered, not cut)
+            if (b != Blocks.CRAFTING_TABLE && (storage != null && storage.inBase(q.getX(), q.getZ(), 0) || chestNear(q) || BaseGuard.farmNear(q, 0) != null) && !placedStations.contains(q)) continue;
             double d = q.distSqr(p);
             if (d < bd) { bd = d; best = q.immutable(); }
         }
@@ -3572,7 +5116,9 @@ public final class GatherRun {
      * A free cell next to the player, on solid ground, out of the player's way and out of the build box; in the base
      * only beside the build box. {@code lone}: no chest beside it (so a chest put there stays a single chest).
      */
-    BlockPos placeSpot(Minecraft mc, boolean lone) {
+    BlockPos placeSpot(Minecraft mc, boolean lone) { return placeSpot(mc, lone, c -> true); }
+
+    BlockPos placeSpot(Minecraft mc, boolean lone, java.util.function.Predicate<BlockPos> ok) {
         LocalPlayer p = mc.player;
         BlockPos feet = p.blockPosition();
         BlockPos best = null;
@@ -3582,28 +5128,30 @@ public final class GatherRun {
             BlockPos c = feet.offset(dx, dy, dz);
             if (Math.abs(dx) <= 0 && Math.abs(dz) <= 0) continue;
             if (p.getBoundingBox().inflate(0.05).intersects(new net.minecraft.world.phys.AABB(c))) continue;
-            BlockState s = mc.level.getBlockState(c);
-            // (not only literal air: short grass, flowers, a snow layer, leaf litter ... the station goes in their place;
-            // water too: a block put there replaces it; a start can be a swamp with water all round)
-            if (!(s.isAir() || replaceable(s) || s.getBlock() == net.minecraft.world.level.block.Blocks.WATER) || badSpots.contains(c)) continue;
-            BlockPos below = c.below();
-            if (!standOn(mc, below)) continue;
-            if (GatherBridge.inBox(schem, origin, c, 1)) continue;
-            // the site's chest: at a height where the builder takes it as a supply container (Job's layout check)
-            if (lone && (c.getY() < origin.getY() - 1 || c.getY() > origin.getY() + schem.sy + 4)) continue;
-            // in the base: only right by the build box and under the open sky (never in a house)
-            if ((storage != null && storage.inBase(c.getX(), c.getZ(), 0) || chestNear(c)) && !(GatherBridge.inBox(schem, origin, c, 3) && mc.level.canSeeSky(c))) continue;
-            if (lone) {
-                boolean chestBeside = false;
-                for (Direction dir : Direction.Plane.HORIZONTAL) if (mc.level.getBlockState(c.relative(dir)).getBlock() instanceof ChestBlock) chestBeside = true;
-                if (chestBeside) continue;
-            }
-            Vec3 hit = Vec3.atCenterOf(below).add(0, 0.5, 0);
+            if (!siteCell(mc, c, lone)) continue;
+            Vec3 hit = Vec3.atCenterOf(c.below()).add(0, 0.5, 0);
             double d = p.getEyePosition().distanceTo(hit);
             if (d > 4.2) continue;
-            if (d < bd) { bd = d; best = c; }
+            if (d < bd && ok.test(c)) { bd = d; best = c; }
         }
         return best;
+    }
+
+    /** What a cell for a station has to be, wherever the player stands. */
+    private boolean siteCell(Minecraft mc, BlockPos c, boolean lone) {
+        BlockState s = mc.level.getBlockState(c);
+        // (not only literal air: short grass, flowers, a snow layer, leaf litter ... the station goes in their place;
+        // water too: a block put there replaces it; one start is a swamp with water all round)
+        if (!(s.isAir() || replaceable(s) || s.getBlock() == net.minecraft.world.level.block.Blocks.WATER) || badSpots.contains(c)) return false;
+        BlockPos below = c.below();
+        if (!standOn(mc, below)) return false;
+        if (GatherBridge.inBox(schem, origin, c, 1) || BaseGuard.farmNear(c, 0) != null) return false;
+        // the site's chest: at a height where the builder takes it as a supply container (Job's layout check)
+        if (lone && (c.getY() < origin.getY() - 1 || c.getY() > origin.getY() + schem.sy + 4)) return false;
+        // in the base: only right by the build box and under the open sky (never in a house)
+        if ((storage != null && storage.inBase(c.getX(), c.getZ(), 0) || chestNear(c)) && !(GatherBridge.inBox(schem, origin, c, 3) && mc.level.canSeeSky(c))) return false;
+        if (lone) for (Direction dir : Direction.Plane.HORIZONTAL) if (mc.level.getBlockState(c.relative(dir)).getBlock() instanceof ChestBlock) return false;
+        return true;
     }
 
     /** (0.9.9) The cell the player stands in, when a station could go there from a jump: standing on a block with a sturdy top, room
@@ -3617,7 +5165,7 @@ public final class GatherRun {
             BlockState s = mc.level.getBlockState(f.above(d));
             if (!s.getFluidState().isEmpty() || !s.getCollisionShape(mc.level, f.above(d)).isEmpty()) return null;
         }
-        if (GatherBridge.inBox(schem, origin, f, 1)) return null;
+        if (GatherBridge.inBox(schem, origin, f, 1) || BaseGuard.farmNear(f, 0) != null) return null;
         if (storage != null && storage.inBase(f.getX(), f.getZ(), 0) || chestNear(f)) return null;
         return f.immutable();
     }
@@ -3656,7 +5204,7 @@ public final class GatherRun {
         float bh = Float.MAX_VALUE;
         for (int dy = 0; dy <= 1; dy++) for (Direction dir : Direction.Plane.HORIZONTAL) {
             BlockPos c = feet.relative(dir).above(dy);
-            if (badSpots.contains(c) || GatherBridge.inBox(schem, origin, c, 1)) continue;
+            if (badSpots.contains(c) || GatherBridge.inBox(schem, origin, c, 1) || BaseGuard.farmNear(c, 0) != null) continue;
             if (storage != null && storage.inBase(c.getX(), c.getZ(), 0) || chestNear(c)) continue;
             if (p.getBoundingBox().inflate(0.05).intersects(new net.minecraft.world.phys.AABB(c))) continue;
             BlockState s = mc.level.getBlockState(c);
@@ -3680,7 +5228,7 @@ public final class GatherRun {
     static void holdBestTool(Minecraft mc, BlockState s) {
         Inventory inv = mc.player.getInventory();
         float best = 1.0f;
-        for (int i = 0; i < 36; i++) best = Math.max(best, inv.getItem(i).getDestroySpeed(s));
+        for (int i = 0; i < 36; i++) if (!spoils(inv.getItem(i)) && !SilkTool.spoils(inv, inv.getItem(i), s)) best = Math.max(best, inv.getItem(i).getDestroySpeed(s));
         if (best <= 1.0f) {
             // no tool is quicker: one in the hand would only lose a use (own mining dug more than half its dirt with the pickaxe it had for the stone)
             if (!inv.getSelectedItem().isDamageableItem()) return;
@@ -3688,7 +5236,44 @@ public final class GatherRun {
             return;
         }
         final float b = best;
-        hold(mc, st -> st.getDestroySpeed(s) >= b);
+        hold(mc, st -> st.getDestroySpeed(s) >= b && !spoils(st) && !SilkTool.spoils(inv, st, s));
+    }
+
+    /** Whether the gather step under way would lose its drop with this item in hand ({@link Sources#spoils}). */
+    private static boolean spoils(ItemStack st) {
+        return current != null && current.action instanceof GatherAction ga && !st.isEmpty() && Sources.spoils(ga.g.source(), GameFacts.id(st.getItem()));
+    }
+
+    /** Off the hotbar, which the miner picks its tool from: what breaks the step's blocks and loses the drop. */
+    static void stashSpoilers(Minecraft mc, mcb.gather.Source src) {
+        LocalPlayer p = mc.player;
+        Inventory inv = p.getInventory();
+        if (p.containerMenu != p.inventoryMenu) return;
+        for (int i = 0; i < 9; i++) {
+            if (inv.getItem(i).isEmpty() || !Sources.spoils(src, GameFacts.id(inv.getItem(i).getItem()))) continue;
+            int to = -1;
+            for (int j = 9; j < 36 && to < 0; j++) if (inv.getItem(j).isEmpty()) to = j;
+            for (int j = 9; j < 36 && to < 0; j++) if (!Sources.spoils(src, GameFacts.id(inv.getItem(j).getItem()))) to = j;
+            if (to >= 0) mc.gameMode.handleContainerInput(p.inventoryMenu.containerId, to, i, ContainerInput.SWAP, p);
+        }
+    }
+
+    /** Shears into one of the first eight hotbar slots (an empty one, else the seventh). */
+    static void shearsToHotbar(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        Inventory inv = p.getInventory();
+        for (int i = 0; i < 8; i++) if (inv.getItem(i).is(Items.SHEARS)) return;
+        if (p.containerMenu != p.inventoryMenu) return;
+        int to = 6;
+        for (int i = 7; i > 0; i--) if (inv.getItem(i).isEmpty()) to = i;
+        for (int i = 8; i < 36; i++) {
+            if (!inv.getItem(i).is(Items.SHEARS)) continue;
+            // (menu slots: the main inventory is 9..35, the hotbar 36..44)
+            mc.gameMode.handleContainerInput(p.inventoryMenu.containerId, i < 9 ? 36 + i : i, to, ContainerInput.SWAP, p);
+            return;
+        }
+        // (the spare in the off hand, menu slot 45: carriesAny counts it, but nothing is broken with it there)
+        if (p.getOffhandItem().is(Items.SHEARS)) mc.gameMode.handleContainerInput(p.inventoryMenu.containerId, 45, to, ContainerInput.SWAP, p);
     }
 
     static void lookAt(LocalPlayer p, Vec3 hit) {
@@ -3775,6 +5360,15 @@ public final class GatherRun {
             if (to < 0) return;
             mc.gameMode.handleContainerInput(p.inventoryMenu.containerId, to, i, ContainerInput.SWAP, p);
         }
+    }
+
+    /** The tool a dig is planned with onto the hotbar when it is not there, into slot 7 (Baritone puts its blocks in 8 and a pickaxe in 0). */
+    static void keepOnHotbar(Minecraft mc, String tool) {
+        LocalPlayer p = mc.player;
+        List<String> slots = new ArrayList<>();
+        for (int i = 0; i < 36; i++) slots.add(GameFacts.id(p.getInventory().getItem(i).getItem()));
+        int i = DigSpeeds.offHotbar(slots, tool);
+        if (i >= 0 && p.containerMenu == p.inventoryMenu) mc.gameMode.handleContainerInput(p.inventoryMenu.containerId, i, 7, ContainerInput.SWAP, p);
     }
 
     static void click(Minecraft mc, AbstractContainerMenu menu, int slot, int button, ContainerInput type) {

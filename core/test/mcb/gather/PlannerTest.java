@@ -38,7 +38,11 @@ class PlannerTest {
 
     static Planner planner(Map<String, Integer> moreFuel) { return planner(moreFuel, false); }
 
-    static Planner planner(Map<String, Integer> moreFuel, boolean webs) {
+    static Planner planner(Map<String, Integer> moreFuel, boolean webs) { return planner(moreFuel, webs, false); }
+
+    static Planner planner(Map<String, Integer> moreFuel, boolean webs, boolean hay) { return planner(moreFuel, webs, hay, false); }
+
+    static Planner planner(Map<String, Integer> moreFuel, boolean webs, boolean hay, boolean carve) {
         List<Recipe> r = new ArrayList<>();
         r.add(Recipe.craft("oak_planks", true, "oak_planks", 4, n(1, List.of("oak_log"))));
         r.add(Recipe.craft("birch_planks", true, "birch_planks", 4, n(1, List.of("birch_log"))));
@@ -51,8 +55,11 @@ class PlannerTest {
         r.add(Recipe.craft("oak_fence", false, "oak_fence", 3, cat(n(4, List.of("oak_planks")), n(2, List.of("stick")))));
         r.add(Recipe.craft("oak_door", false, "oak_door", 3, n(6, List.of("oak_planks"))));
         r.add(Recipe.craft("white_wool", true, "white_wool", 1, n(4, List.of("string"))));
+        r.add(Recipe.craft("bow", false, "bow", 1, cat(n(3, List.of("stick")), n(3, List.of("string")))));
         r.add(Recipe.craft("iron_block", false, "iron_block", 1, n(9, List.of("iron_ingot"))));
         r.add(Recipe.craft("iron_ingot_from_block", true, "iron_ingot", 9, n(1, List.of("iron_block"))));
+        r.add(Recipe.craft("hay_block", false, "hay_block", 1, n(9, List.of("wheat"))));
+        r.add(Recipe.craft("wheat", true, "wheat", 9, n(1, List.of("hay_block"))));
         r.add(Recipe.craft("diamond_pickaxe", false, "diamond_pickaxe", 1, cat(n(3, List.of("diamond")), n(2, List.of("stick")))));
         r.add(Recipe.craft("diamond_block", false, "diamond_block", 1, n(9, List.of("diamond"))));
         r.add(Recipe.craft("redstone_block", false, "redstone_block", 1, n(9, List.of("redstone"))));
@@ -87,7 +94,11 @@ class PlannerTest {
         fuel.putAll(moreFuel);
         r.add(Recipe.craft("shears", true, "shears", 1, n(2, List.of("iron_ingot"))));
         r.add(Recipe.craft("stone_sword", false, "stone_sword", 1, cat(n(2, List.of("cobblestone")), n(1, List.of("stick")))));
-        return new Planner(r, Sources.sources(tools, webs), fuel);
+        r.add(Recipe.craft("jack_o_lantern", true, "jack_o_lantern", 1, cat(n(1, List.of("carved_pumpkin")), n(1, List.of("torch")))));
+        if (carve) r.add(Sources.CARVE);
+        Map<String, Source> src = new LinkedHashMap<>(Sources.sources(tools, webs, hay));
+        Sources.mobSwitch(src, null);   // (the client's default: nothing from mobs; WoolPlanTest has those)
+        return new Planner(r, src, fuel);
     }
 
     static Map<String, Integer> m(Object... kv) {
@@ -134,6 +145,9 @@ class PlannerTest {
                 String got = world == null ? g.item() : g.anyOf().stream().filter(world::contains).findFirst().orElse(null);
                 assertTrue(got != null, "hunts " + g + " (" + g.anyOf() + ") in a world of " + world);
                 inv.merge(got, g.count(), Integer::sum);
+            } else if (s instanceof Step.Hunt h) {
+                assertTrue(inv.getOrDefault(h.tool(), 0) > 0, "no tool for " + h + " in " + inv);
+                inv.merge(h.item(), h.count(), Integer::sum);
             } else if (s instanceof Step.Craft c) {
                 if (c.recipe().station() == Recipe.Station.TABLE) station(inv, near, Planner.TABLE);
                 int made = 0;
@@ -181,6 +195,19 @@ class PlannerTest {
         assertTrue(planner().plan(m("oak_planks", 4), m("oak_planks", 10), Set.of(), null).done());
     }
 
+    /** A silk touch pickaxe digs stone, not cobblestone (seen: 3 minutes of it, then given up): a plain one is made; for obsidian it will do. */
+    @Test void aSilkTouchPickaxeIsNoWayToCobblestone() {
+        Planner p = planner();
+        Map<String, Integer> goal = m("cobblestone", 4), have = m("iron_pickaxe", 1);
+        assertEquals(1, p.plan(goal, have, Set.of(), Set.of()).steps().size());
+        Map<String, Integer> apart = Sources.silkApart(have, m("iron_pickaxe", 1), goal.keySet());
+        assertTrue(p.plan(goal, apart, Set.of(), Set.of()).steps().stream().anyMatch(s -> s instanceof Step.Craft c && c.recipe().output().equals("wooden_pickaxe")));
+        assertEquals(m("iron_pickaxe", 1, Sources.SILK + "iron_pickaxe", 1), Sources.silkApart(m("iron_pickaxe", 2), m("iron_pickaxe", 1), Set.of()), "the plain one still counts");
+        assertEquals(have, Sources.silkApart(have, m("iron_pickaxe", 1), Set.of("iron_pickaxe")), "wanted by the goal itself");
+        assertTrue(Sources.sameWithSilk(new Source("obsidian", List.of("obsidian"), List.of("diamond_pickaxe"), 1)));
+        assertFalse(Sources.sameWithSilk(new Source("cobblestone", List.of("stone", "cobblestone"), List.of("wooden_pickaxe"), 1)));
+    }
+
     @Test void cobblestoneNeedsAPickaxeFirst() {
         Plan plan = planner().plan(m("cobblestone", 3), m(), Set.of(), null);
         List<String> s = plan.steps().stream().map(Object::toString).toList();
@@ -212,9 +239,9 @@ class PlannerTest {
     }
 
     @Test void cannotGetMobItemsButPlansTheRest() {
-        Plan plan = planner().plan(m("white_wool", 2, "oak_planks", 4), m(), Set.of(), null);
-        assertTrue(plan.cannot().get("white_wool").contains("string"), plan.cannot().toString());
-        assertTrue(plan.cannot().get("white_wool").contains("mobs"), plan.cannot().toString());
+        Plan plan = planner().plan(m("bow", 1, "oak_planks", 4), m(), Set.of(), null);
+        assertTrue(plan.cannot().get("bow").contains("string"), plan.cannot().toString());
+        assertTrue(plan.cannot().get("bow").contains("mobs"), plan.cannot().toString());
         assertEquals(1, plan.cannot().size());
         assertFalse(plan.done());
     }
@@ -223,7 +250,7 @@ class PlannerTest {
         Planner p = planner();
         assertTrue(p.cost("iron_ingot") < Planner.INF);
         assertTrue(p.cost("iron_block") < Planner.INF);
-        assertEquals(Planner.INF, p.cost("white_wool"));
+        assertEquals(Planner.INF, p.cost("bow"));
     }
 
     @Test void seenWoodIsPreferred() {
@@ -326,11 +353,11 @@ class PlannerTest {
     }
 
     @Test void storedItemThatCantBeMadeStillCounts() {
-        Plan plan = planner().plan(m("white_wool", 2), m(), m("white_wool", 2), Set.of(), null);
+        Plan plan = planner().plan(m("string", 2), m(), m("string", 2), Set.of(), null);
         assertTrue(plan.cannot().isEmpty(), plan.cannot().toString());
-        assertEquals(List.of("take 2 white_wool"), strs(plan));
-        Plan shortOf = planner().plan(m("white_wool", 4), m(), m("white_wool", 2), Set.of(), null);
-        assertTrue(shortOf.cannot().get("white_wool").contains("mobs"), shortOf.cannot().toString());
+        assertEquals(List.of("take 2 string"), strs(plan));
+        Plan shortOf = planner().plan(m("string", 4), m(), m("string", 2), Set.of(), null);
+        assertTrue(shortOf.cannot().get("string").contains("mobs"), shortOf.cannot().toString());
     }
 
     @Test void storageRunsReachTheGoal() {
@@ -533,6 +560,36 @@ class PlannerTest {
     @Test void withoutTheSwitchWebsAndStringCannotBeHad() {
         Plan plan = planner().plan(m("cobweb", 4, "string", 2), m(), m(), Set.of(), Set.of());
         assertEquals(Set.of("cobweb", "string"), plan.cannot().keySet());
+    }
+
+    /** (-Dmcbc.carve) Pumpkins are cut with shears, made before the pumpkins are gathered, and never used up. */
+    @Test void pumpkinsAreCarvedWithShears() {
+        Planner p = planner(Map.of(), false, false, true);
+        Plan plan = p.plan(m("carved_pumpkin", 3), m(), m(), Set.of(), Set.of());
+        assertTrue(plan.cannot().isEmpty(), plan.cannot().toString());
+        assertEquals(1, crafted(plan, "shears"), plan.steps().toString());
+        assertEquals(3, crafted(plan, "carved_pumpkin"), plan.steps().toString());
+        List<String> l = plan.steps().stream().map(Object::toString).toList();
+        assertTrue(l.indexOf("craft shears x1 (1)") < l.indexOf("gather 3 pumpkin"), l.toString());
+        simulate(p, m("carved_pumpkin", 3), new HashMap<>(), Set.of());
+        // carried or stored shears do
+        assertEquals(List.of("craft carved_pumpkin x2 (2)"), p.plan(m("carved_pumpkin", 2), m("pumpkin", 2, "shears", 1), m(), Set.of(), Set.of()).steps().stream().map(Object::toString).toList());
+        assertEquals(0, crafted(p.plan(m("carved_pumpkin", 2), m("pumpkin", 2), m("shears", 1), Set.of(), Set.of()), "shears"));
+        assertEquals(Set.of("carved_pumpkin"), planner().plan(m("carved_pumpkin", 1), m("pumpkin", 2, "shears", 1), m(), Set.of(), Set.of()).cannot().keySet());
+    }
+
+    /** (-Dmcbc.hay) Bales are taken by hand, and wheat is made from them: as few as will do. */
+    @Test void wheatIsMadeFromHay() {
+        Planner p = planner(Map.of(), false, true);
+        Plan plan = p.plan(m("hay_block", 2, "wheat", 10), m(), m(), Set.of(), Set.of());
+        assertTrue(plan.cannot().isEmpty(), plan.cannot().toString());
+        int hay = 0;
+        for (Step s : plan.steps()) if (s instanceof Step.Gather g && Sources.hay(g.source())) hay += g.count();
+        assertEquals(4, hay, plan.steps().toString());
+        assertEquals(0, crafted(plan, "wooden_pickaxe"), plan.steps().toString());
+        simulate(p, m("hay_block", 2, "wheat", 10), new HashMap<>(), Set.of());
+        assertEquals(Set.of("hay_block"), planner().plan(m("hay_block", 2), m(), m(), Set.of(), Set.of()).cannot().keySet());
+        assertFalse(Sources.hay(p.sources().get("sand")) || Sources.web(p.sources().get("hay_block")));
     }
 
     @Test void storedSaplingsAreNotBurnt() {

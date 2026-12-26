@@ -3,6 +3,6 @@
   "minVersion": "0.8",
   "package": "mcbc.mixin.baritone",
   "compatibilityLevel": "JAVA_25",
-  "client": ["BaritoneDropsMixin", "BaritoneGuardMixin"],
+  "client": ["BaritoneDropsMixin", "BaritoneGuardMixin", "BaritoneToolMixin"],
   "injectors": {"defaultRequire": 1}
 }

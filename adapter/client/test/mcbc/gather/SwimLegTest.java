@@ -25,6 +25,7 @@ class SwimLegTest {
     String check(boolean swimOn, String activity, int ticks) throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(mcb.bot.Grid.SWIM == swimOn, "MCB_SWIM is the other way in this run (tools/test-client.sh runs this class both ways)");
         job = Client.make(mcbc.Job.class);
+        Client.set(mcbc.Job.class, "setup", job, mcbc.BuildSetup.PLAYER);
         var b = Client.make(mcb.bot.Builder.class);
         Client.set(Class.forName("mcb.bot.BuildState"), "activity", b, activity);
         Client.set(mcbc.Job.class, "builder", job, b);

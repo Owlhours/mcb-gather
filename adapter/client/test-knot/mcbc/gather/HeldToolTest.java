@@ -42,6 +42,22 @@ class HeldToolTest {
         assertTrue(w.player.getInventory().getSelectedItem().is(Items.WOODEN_SHOVEL));
     }
 
+    /** A silk touch pickaxe brought stone for the cobblestone wanted, with a plain one beside it : the plain one digs stone, the quick one the rest. */
+    @Test
+    void aSilkTouchPickaxeStaysInTheBagForStone() {
+        ItemStack silk = new ItemStack(Items.DIAMOND_PICKAXE);
+        silk.enchant(TestServer.get().registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT)
+            .getOrThrow(net.minecraft.world.item.enchantment.Enchantments.SILK_TOUCH), 1);
+        GatherWorld w = holding(silk, new ItemStack(Items.STONE_PICKAXE));
+        GatherRun.holdBestTool(w.mc, Blocks.STONE.defaultBlockState());
+        assertTrue(w.player.getInventory().getSelectedItem().is(Items.STONE_PICKAXE));
+        GatherRun.holdBestTool(w.mc, Blocks.OBSIDIAN.defaultBlockState());
+        assertTrue(w.player.getInventory().getSelectedItem().is(Items.DIAMOND_PICKAXE));
+        GatherWorld only = holding(new ItemStack(Items.DIRT), silk);
+        GatherRun.holdBestTool(only.mc, Blocks.STONE.defaultBlockState());
+        assertTrue(only.player.getInventory().getSelectedItem().is(Items.DIAMOND_PICKAXE), "none other breaks it");
+    }
+
     @Test
     void withToolsInEverySlotItDigsAllTheSame() {
         ItemStack[] all = new ItemStack[9];

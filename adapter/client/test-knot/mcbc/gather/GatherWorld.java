@@ -25,6 +25,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -47,7 +48,7 @@ final class GatherWorld {
         @Override public void swing(InteractionHand hand) { }
     }
 
-    /** Breaks nothing, sends nothing; notes the last block asked for. */
+    /** Breaks nothing, sends nothing; notes the last block asked for. A hotbar swap in the inventory is made. */
     static final class Hands extends MultiPlayerGameMode {
         BlockPos breaking;
 
@@ -56,6 +57,15 @@ final class GatherWorld {
         @Override public boolean continueDestroyBlock(BlockPos p, Direction face) { breaking = p; return true; }
 
         @Override public void stopDestroyBlock() { breaking = null; }
+
+        @Override public void handleContainerInput(int containerId, int slot, int button, ContainerInput type, net.minecraft.world.entity.player.Player p) {
+            if (containerId != p.inventoryMenu.containerId || type != ContainerInput.SWAP) return;
+            var inv = p.getInventory();
+            int from = slot >= 36 ? slot - 36 : slot;
+            var held = inv.getItem(button);
+            inv.setItem(button, inv.getItem(from));
+            inv.setItem(from, held);
+        }
     }
 
     /** Chunks made when asked for, within 8 of the player; unloaded beyond. (Made with TestClient.blank.) */
@@ -98,7 +108,7 @@ final class GatherWorld {
         TestClient.set(mc, "gameThread", Thread.currentThread());
         TestClient.set(mc, "gameDirectory", new java.io.File("."));
         Options o = TestClient.blank(Options.class);
-        for (String k : List.of("keyUp", "keyJump")) TestClient.set(o, k, TestClient.blank(KeyMapping.class));
+        for (String k : List.of("keyUp", "keyJump", "keyAttack")) TestClient.set(o, k, TestClient.blank(KeyMapping.class));
         TestClient.set(mc, "options", o);
         hands = new Hands(mc);
         mc.gameMode = hands;

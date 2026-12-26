@@ -185,9 +185,9 @@ class SafetyResumeTest {
         building(DAMAGE, home);
         var slot = new net.minecraft.client.KeyMapping("test.slot1", -1, net.minecraft.client.KeyMapping.Category.MISC);
         Client.set(net.minecraft.client.Options.class, "keyHotbarSlots", c.mc.options, new net.minecraft.client.KeyMapping[] {slot});
-        var m = GatherRun.class.getDeclaredMethod("controls", net.minecraft.client.Minecraft.class);
+        var m = OwnerKeys.class.getDeclaredMethod("controls", net.minecraft.client.Minecraft.class);
         m.setAccessible(true);
-        var keys = java.util.List.of((net.minecraft.client.KeyMapping[]) m.invoke(r, c.mc));
+        var keys = java.util.List.of((net.minecraft.client.KeyMapping[]) m.invoke(null, c.mc));
         assertTrue(keys.contains(c.mc.options.keyDrop));
         assertTrue(keys.contains(c.mc.options.keySwapOffhand));
         assertTrue(keys.contains(slot));

@@ -58,7 +58,7 @@ public final class TreeScan {
     /** Whether trunks can be looked up in this game: singleplayer, in the overworld (the world looked at), and the blocks are logs. */
     public static boolean available(Minecraft mc, List<Block> blocks) {
         if (!enabled || mc.getSingleplayerServer() == null || !SeedMap.overworld(mc) || blocks.isEmpty()) return false;
-        if (webs(blocks)) return true;
+        if (webs(blocks) || hay(blocks)) return true;
         for (Block b : blocks) if (!b.defaultBlockState().is(BlockTags.LOGS)) return false;
         return true;
     }
@@ -66,6 +66,25 @@ public final class TreeScan {
     /** (asked for only with -Dmcbc.webs=on) Cobwebs are looked up the same way: they hang in mineshafts, which no biome tells, so in every chunk out to {@link #RADIUS}. */
     static boolean webs(java.util.Collection<Block> blocks) {
         return blocks.size() == 1 && blocks.contains(net.minecraft.world.level.block.Blocks.COBWEB);
+    }
+
+    /** (unless -Dmcbc.hay=off) Hay bales: around the places where the seed allows a village, then in the nearest chunks. */
+    static boolean hay(java.util.Collection<Block> blocks) {
+        return blocks.size() == 1 && blocks.contains(net.minecraft.world.level.block.Blocks.HAY_BLOCK);
+    }
+
+    /** The chunks to look for hay in: those about {@code villages} (chunks {x, z}), nearest first, then the others of {@code all}. Returns how many the first are. */
+    static int villagesFirst(List<ChunkPos> all, List<int[]> villages) {
+        List<ChunkPos> first = new ArrayList<>(), rest = new ArrayList<>();
+        for (ChunkPos c : all) {
+            boolean in = false;
+            for (int[] v : villages) if (Math.max(Math.abs(v[0] - c.x()), Math.abs(v[1] - c.z())) <= mcb.gather.Villages.REACH) { in = true; break; }
+            (in ? first : rest).add(c);
+        }
+        all.clear();
+        all.addAll(first);
+        all.addAll(rest);
+        return first.size();
     }
 
     /**
@@ -81,11 +100,19 @@ public final class TreeScan {
         List<String> ids = new ArrayList<>();
         for (Block b : blocks) ids.add(net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(b).getPath());
         Predicate<int[]> grows = SeedMap.biomeFilter(mc, ids);   // null = no biome knowledge: every chunk, smaller radius
-        int radius = grows == null && !webs(blocks) ? RADIUS_NO_BIOMES : RADIUS;
+        int radius = grows == null && !webs(blocks) && !hay(blocks) ? RADIUS_NO_BIOMES : RADIUS;
         Set<BlockPos> skipCopy = new HashSet<>(skip);
         // the candidate chunks, nearest first (biome sampling off the client thread)
-        return mcbc.StepHold.track(CompletableFuture.supplyAsync(() -> chunks(from, radius, grows), SeedMap.POOL)
-            .thenCompose(list -> new Search(server, level, want, from, skipCopy, keepOut, list).start()));
+        return mcbc.StepHold.track(CompletableFuture.supplyAsync(() -> {
+                List<ChunkPos> list = chunks(from, radius, grows);
+                int first = 0;
+                if (hay(blocks)) {
+                    List<int[]> places = new ArrayList<>(SeedMap.villages(mc, from.getX(), from.getZ(), radius));
+                    if (!places.isEmpty()) places.add(new int[] {from.getX() >> 4, from.getZ() >> 4});   // (what stands about the player, whatever the seed says)
+                    first = villagesFirst(list, places);
+                }
+                return new Search(server, level, want, from, skipCopy, keepOut, list, first);
+            }, SeedMap.POOL).thenCompose(Search::start));
     }
 
     /** Chunk positions out to radius blocks, nearest first; with a biome filter only chunks where a sample grows it. */
@@ -123,10 +150,13 @@ public final class TreeScan {
         final List<ChunkPos> todo;
         final List<Trunk> found = new ArrayList<>();
         final CompletableFuture<List<Trunk>> done = new CompletableFuture<>();
+        /** (hay) So many of {@link #todo} lie about places where a village may be. */
+        final int first;
         int next, inFlight, loaded;
         final long started = System.nanoTime();
 
-        Search(MinecraftServer server, ServerLevel level, Set<Block> want, BlockPos from, Set<BlockPos> skip, Predicate<BlockPos> keepOut, List<ChunkPos> todo) {
+        Search(MinecraftServer server, ServerLevel level, Set<Block> want, BlockPos from, Set<BlockPos> skip, Predicate<BlockPos> keepOut, List<ChunkPos> todo, int first) {
+            this.first = first;
             this.server = server; this.level = level; this.want = want; this.from = from; this.skip = skip; this.keepOut = keepOut; this.todo = todo;
         }
 
@@ -167,6 +197,7 @@ public final class TreeScan {
         boolean enough() {
             if (next >= todo.size() || loaded >= MAX_CHUNKS) return true;
             if (System.nanoTime() - started > 60_000_000_000L) return true;   // a minute at most
+            if (first > 0 && next >= first && !found.isEmpty()) return true;   // (hay, and all villages in reach looked at)
             if (found.size() < ENOUGH) return false;
             double best = Double.MAX_VALUE;
             for (Trunk t : found) best = Math.min(best, t.score());
@@ -193,7 +224,8 @@ public final class TreeScan {
             ChunkPos cp = c.getPos();
             BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
             int minY = level.getMinY();
-            if (webs(want)) { readWebs(c, q, minY); return; }
+            if (webs(want)) { readAll(c, q, minY, 400); return; }
+            if (hay(want)) { readAll(c, q, minY, 24); return; }   // (in the open or under a roof)
             for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
                 int x = cp.getMinBlockX() + lx, z = cp.getMinBlockZ() + lz;
                 int top = c.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz);
@@ -212,15 +244,15 @@ public final class TreeScan {
             }
         }
 
-        /** Server thread: the web of this chunk that is best to get to (one is enough: where one hangs there are more, and Baritone sees those). */
-        void readWebs(LevelChunk c, BlockPos.MutableBlockPos q, int minY) {
+        /** Server thread: the web or bale of this chunk, down to {@code depth} below the surface, that is best to get to (one is enough: where one is there are more, and Baritone sees those). */
+        void readAll(LevelChunk c, BlockPos.MutableBlockPos q, int minY, int depth) {
             ChunkPos cp = c.getPos();
             Trunk best = null;
             for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
                 int x = cp.getMinBlockX() + lx, z = cp.getMinBlockZ() + lz, top = c.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz);
                 // (a mineshaft under the sea: 20 dives at its webs, each called off for want of air) the way down would start in water
                 if (!c.getBlockState(q.set(x, top, z)).getFluidState().isEmpty()) continue;
-                for (int y = top; y > minY; y--) {
+                for (int y = top; y > Math.max(minY, top - depth); y--) {
                     if (!want.contains(c.getBlockState(q.set(x, y, z)).getBlock())) continue;
                     Trunk t = new Trunk(q.immutable(), (int) Math.hypot(x - from.getX(), z - from.getZ()), Math.abs(y - from.getY()), false);
                     if ((best == null || t.score() < best.score()) && takes(t.pos())) best = t;

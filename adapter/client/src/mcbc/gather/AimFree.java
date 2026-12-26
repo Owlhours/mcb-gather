@@ -66,7 +66,9 @@ public final class AimFree {
         boolean nether = NetherRun.running();
         BlockPos t = digTarget;
         digTarget = null;   // (a step that is dropped, by a pause or by lava near the bot, does not get to clear it)
-        if (!nether && (run == null || run.state() != GatherRun.State.RUNNING) || p == null || mc.level == null || mc.gameMode == null || mc.gui.screen() != null) return;
+        // (the block put down for stripping is taken back also when the run is paused or over)
+        // (ConcreteAction.cleaning: a stopped or paused run still mines back the one block it put down)
+        if (!nether && (run == null || run.state() != GatherRun.State.RUNNING) && !ConcreteAction.cleaning() && !StripYard.leftover(t) || p == null || mc.level == null || mc.gameMode == null || mc.gui.screen() != null) return;
         // (Baritone's own break: only while it clicks. When it does not, it has not chosen its tool or is not breaking that
         // block yet, and its BlockBreakHelper resets a break on every tick it does not click: holding the attack ourselves
         // then broke by hand for minutes, or never. Seen: 80 s on one ice block with an empty hand.)

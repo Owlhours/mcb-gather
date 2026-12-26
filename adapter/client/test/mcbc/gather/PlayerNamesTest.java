@@ -60,6 +60,7 @@ class PlayerNamesTest {
 
     @Test void theSafetyStopDoesNotNameThePlayer() {
         var job = Client.make(mcbc.Job.class);
+        Client.set(mcbc.Job.class, "setup", job, mcbc.BuildSetup.PLAYER);
         Client.set(Player.class, "foodData", c.me, new net.minecraft.world.food.FoodData());
         Other other = named(Other.class, OTHER);
         Client.set(Entity.class, "position", other, c.me.position().add(new Vec3(3, 0, 0)));

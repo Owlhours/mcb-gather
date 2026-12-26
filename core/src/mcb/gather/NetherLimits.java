@@ -21,6 +21,17 @@ public final class NetherLimits {
     public static final int FORT = 16;
     /** The lava sea is at 31. */
     public static final int LOWEST = 40;
+    /** ... but for goods that lie low by nature it digs down to here: magma block and soul sand lie between the sea and 40, and it
+     *  walked about above them until lava sent it home (simulated: one land each 0 of 3, at 33 3 of 3). */
+    public static final int LOWEST_FOR_LOW = 33;
+    private static final java.util.Set<String> LIES_LOW = java.util.Set.of("magma_block", "soul_sand", "soul_soil");
+    private int lowest = LOWEST;
+
+    /** What the trip is after: with any good that lies low among it, the floor is {@link #LOWEST_FOR_LOW}. */
+    public NetherLimits after(java.util.Collection<String> goods) {
+        lowest = goods.stream().anyMatch(LIES_LOW::contains) ? LOWEST_FOR_LOW : LOWEST;
+        return this;
+    }
     /** What the shell and the ways take of the pickaxes, on top of the blocks asked for. */
     private static final int OTHER_BREAKS = 120;
 
@@ -65,7 +76,7 @@ public final class NetherLimits {
 
     /** A block that is not taken: too far from the portal, too near the lava sea, or near lava it fled from. Any thread. */
     public boolean leaveOut(int x, int y, int z) {
-        if (d2(portal, x, y, z) > TAKE * TAKE || y < Math.min(LOWEST, portal.y() - 1)) return true;
+        if (d2(portal, x, y, z) > TAKE * TAKE || y < Math.min(lowest, portal.y() - 1)) return true;
         for (Cell c : fled) if (d2(c, x, y, z) <= LAVA_KEEP * LAVA_KEEP) return true;
         return false;
     }

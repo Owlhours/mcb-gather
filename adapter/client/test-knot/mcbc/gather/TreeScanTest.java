@@ -82,6 +82,31 @@ class TreeScanTest {
         assertTrue(scan(mc, Blocks.COBWEB, at).isEmpty());
     }
 
+    /** (-Dmcbc.hay) Bales under a roof are found, one place a chunk. */
+    @Test
+    void hayIsFoundUnderARoof() {
+        Minecraft mc = TestClient.install(true);
+        ServerLevel l = TestServer.level();
+        BlockPos at = new BlockPos(1304, ground(l, 1304, 1104), 1104);
+        l.setBlock(at, Blocks.HAY_BLOCK.defaultBlockState(), 2);
+        l.setBlock(at.above(), Blocks.HAY_BLOCK.defaultBlockState(), 2);
+        l.setBlock(at.above(4), Blocks.OAK_PLANKS.defaultBlockState(), 2);
+        assertTrue(TreeScan.available(mc, List.of(Blocks.HAY_BLOCK)));
+        List<TreeScan.Trunk> found = scan(mc, Blocks.HAY_BLOCK, at);
+        assertEquals(1, found.size(), found.toString());
+        assertEquals(at, found.get(0).pos());
+    }
+
+    @Test
+    void chunksOfVillagesComeFirst() {
+        List<net.minecraft.world.level.ChunkPos> l = TreeScan.chunks(new BlockPos(0, 64, 0), 320, null);
+        int all = l.size(), n = TreeScan.villagesFirst(l, List.of(new int[] {12, 0}));
+        assertEquals(13 * 13, n);
+        assertEquals(all, l.size());
+        assertEquals(6, l.get(0).x());   // (the nearest of them)
+        assertEquals(0, l.get(n).x());
+    }
+
     /** (a log hanging in the air over a vine: the least of it) */
     @Test
     void aLogOverAVineHangsInTheAir() {

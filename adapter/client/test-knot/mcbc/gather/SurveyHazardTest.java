@@ -19,6 +19,7 @@ class SurveyHazardTest {
         Minecraft mc = TestWorld.fresh(at);
         TestWorld.put(at.offset(8, 0, 0), Blocks.CHEST.defaultBlockState());
         TestWorld.put(at.offset(1, 0, 0), Blocks.FIRE.defaultBlockState());   // (a fireplace the way to the chest passes)
+        mcbc.Driver.supplies.add(at.offset(8, 0, 0));
         assertEquals(null, GatherRun.survey(mc, "t", RunFixture.glass(), at.offset(3, 0, 3), 16, st -> { }));
         GatherRun run = GatherRun.current;
         for (int i = 0; i < 8; i++) GatherRun.tick(mc);

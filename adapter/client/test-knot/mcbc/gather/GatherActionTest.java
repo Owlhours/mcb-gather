@@ -174,6 +174,22 @@ class GatherActionTest {
         assertTrue(GatherWorld.leftOut().contains(wet), "Baritone goes for the sand under water");
     }
 
+    @Test
+    void sandDeepInAPileUnderWaterIsLeftOutWithIt() {
+        GatherWorld w = new GatherWorld(AT);
+        BlockPos there = AT.offset(400, 0, 0), bottom = there.offset(6, -4, 0), beach = there.offset(20, -3, 0);
+        for (int y = 0; y < 3; y++) { w.block(bottom.above(y), Blocks.SAND); w.block(beach.above(y), Blocks.SAND); }
+        w.block(bottom.above(3), Blocks.WATER);
+        GatherRun.GatherAction a = seeding(w, w.run(null, 0), new SeedMap.Spot(there.getX(), there.getZ(), "desert", 400));
+        until(w, a, 20, GatherBaritone::walking);
+        w.put(there);
+        until(w, a, 20 * 5, () -> !a.seeding);
+        for (int y = 0; y < 3; y++) {
+            assertTrue(GatherWorld.leftOut().contains(bottom.above(y)), "sand " + (2 - y) + " below the water's floor");
+            assertFalse(GatherWorld.leftOut().contains(beach.above(y)), "dry sand left out");
+        }
+    }
+
     // ---- trunks
 
     @Test

@@ -15,6 +15,10 @@ import org.junit.jupiter.api.Test;
 
 /** What a run knows of the containers, from one /mcbc gather to the next. */
 class StorageTest {
+    /** (these are about the survey itself: every chest here may be looked into) */
+    @org.junit.jupiter.api.BeforeEach void all() { System.setProperty("mcbc.takeFrom", "all"); }
+    @org.junit.jupiter.api.AfterEach void given() { System.clearProperty("mcbc.takeFrom"); }
+
     private static final Schem ONE = new Schem(1, 1, 1, new char[] {0});
 
     /** Runs the survey until it ends (Baritone puts the player beside each chest) or {@code ticks} are over. */
@@ -105,5 +109,29 @@ class StorageTest {
         TestPlayer.seen(s.at(5, 0, 0), Map.of(), System.currentTimeMillis() + 1000);   // (the builder took the planks: what SupplyStock saw then)
         GatherRun.addSupplies(s.mc, st);
         assertEquals(Map.of("oak_planks", 10), Site.notInSupplies(st, "oak_planks", 10), "the 10 planks the last build took out are still counted");
+    }
+
+    /** A chest nobody has opened (a dungeon's, a village's) is no player's: no zone round it, though built things stand there; it is not broken either.
+     *  Until the server has answered, both are guarded. */
+    @Test
+    void aNaturalChestGetsNoZone() {
+        Site s = new Site();
+        Storage st = new Storage(s.home, 24);
+        var answer = new java.util.concurrent.CompletableFuture<java.util.Set<net.minecraft.core.BlockPos>>();
+        for (int x : new int[] {5, 20}) {
+            Site.chest(s.at(x, 0, 0), Items.OAK_PLANKS, 1);
+            Storage.Box b = Site.known(st, s.at(x, 0, 0), Items.OAK_PLANKS, 1);
+            b.read = b.reached = false;
+            b.built = true;
+        }
+        mcbc.TestClient.set(st, "naturalQ", answer);
+        assertEquals(2, st.chestGuard().zoneCount());
+        answer.complete(java.util.Set.of(s.at(5, 0, 0)));
+        var g = st.chestGuard();
+        assertEquals(1, g.zoneCount());
+        var own = s.at(20, 0, 0);
+        var natural = s.at(5, 0, 0);
+        assertTrue(g.covers(own.getX(), own.getY(), own.getZ()));
+        assertTrue(!g.covers(natural.getX(), natural.getY(), natural.getZ()) && g.holds(natural.getX(), natural.getY(), natural.getZ()));
     }
 }

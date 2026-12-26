@@ -66,7 +66,7 @@ class WayToTunnelTest {
         GatherBaritone.inventory(true);
         GatherBaritone.rules(true, true);
         BaritoneAPI.getSettings().allowDownward.value = false;
-        BaseGuard.set(new NetherWatch(PLAN, 1, 1, Items.QUARTZ).guard);
+        BaseGuard.set(new NetherWatch(PLAN, 1, 1, java.util.List.of(Items.QUARTZ)).guard);
     }
 
     @AfterEach void down() {

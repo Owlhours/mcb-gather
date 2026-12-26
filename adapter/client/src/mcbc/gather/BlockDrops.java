@@ -31,7 +31,10 @@ public final class BlockDrops {
                     .withParameter(LootContextParams.BLOCK_STATE, b.defaultBlockState())
                     .withParameter(LootContextParams.TOOL, new ItemStack(Items.NETHERITE_PICKAXE))
                     .create(LootContextParamSets.BLOCK);
-                return server.reloadableRegistries().getLootTable(key.get()).getRandomItems(p, 1L);
+                List<ItemStack> out = new java.util.ArrayList<>(server.reloadableRegistries().getLootTable(key.get()).getRandomItems(p, 1L));
+                // leaves drop themselves to shears only, which this roll does not hold: a sheared leaf lying is worth the walk too
+                if (mcb.gather.Sources.shearsOn() && b instanceof net.minecraft.world.level.block.LeavesBlock && b.asItem() != Items.AIR) out.add(new ItemStack(b.asItem()));
+                return out;
             } catch (RuntimeException e) {
                 mcbc.McbcMod.event("the drops of " + b + " could not be rolled (" + e + "): taken as itself");
             }

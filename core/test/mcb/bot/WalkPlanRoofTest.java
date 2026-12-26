@@ -43,20 +43,20 @@ class WalkPlanRoofTest {
 
     /** The same question again, 2 s later: the long searches said no already (seen: 3 s of the game's thread, 20 times). After 30 s, or from another cell, they are made again. */
     @Test void aHopelessQuestionIsLookedAtInFullOnce() {
-        // a platform 30 up with no way down
+        // a platform 30 up with no way down (the goal farther off than the window slides down for: within 40 the first look sees the ground already)
         WalkPlan p = WalkPlanTest.world((x, y, z, base) -> Math.abs(x) <= 2 && Math.abs(z) <= 2 && y >= 1 && y <= 30 ? SimplePalette.STONE : base);
         p.now = 1000;
-        assertEquals(null, p.plan(0, 31, 0, 25, 1, 0, 1));
+        assertEquals(null, p.plan(0, 31, 0, 60, 1, 0, 1));
         long n = p.longSearches;
         assertEquals(true, n > 0);
-        for (int k = 1; k <= 10; k++) { p.now = 1000 + 40 * k; if (k == 5) p.invalidate(); assertEquals(null, p.plan(0, 31, 0, 25, 1, 0, 1)); }
+        for (int k = 1; k <= 10; k++) { p.now = 1000 + 40 * k; if (k == 5) p.invalidate(); assertEquals(null, p.plan(0, 31, 0, 60, 1, 0, 1)); }
         assertEquals(n, p.longSearches, "the long searches again");
-        p.plan(1, 31, 0, 25, 1, 0, 1);
+        p.plan(1, 31, 0, 60, 1, 0, 1);
         long m = p.longSearches;
         assertEquals(true, m > n, "from another cell");
-        p.plan(1, 31, 0, 25, 1, 0, 1);
+        p.plan(1, 31, 0, 60, 1, 0, 1);
         p.now = 3000;
-        p.plan(1, 31, 0, 25, 1, 0, 1);
+        p.plan(1, 31, 0, 60, 1, 0, 1);
         assertEquals(true, p.longSearches > m, "after 30 s");
     }
 }

@@ -28,7 +28,7 @@ abstract class BaritoneGuardMixin {
 
     @Inject(method = {"b" + COST, "breakCostMultiplierAt"}, at = @At("HEAD"), cancellable = true, require = 0, remap = false)
     private void mcbc$breakBuilt(int x, int y, int z, BlockState current, CallbackInfoReturnable<Double> cir) {
-        if (mcbc.gather.BaseGuard.keepsCell(x, y, z) || mcbc.gather.BaseGuard.chestForbids(x, y, z, current)) cir.setReturnValue(1000000.0);
+        if (mcbc.gather.BaseGuard.keepsCell(x, y, z) || mcbc.gather.BaseGuard.chestForbids(x, y, z, current) || mcbc.gather.BaseGuard.notThisWay(x, y, z)) cir.setReturnValue(1000000.0);
     }
 
     @Inject(method = {"b" + COST, "breakCostMultiplierAt"}, at = @At("RETURN"), cancellable = true, require = 0, remap = false)

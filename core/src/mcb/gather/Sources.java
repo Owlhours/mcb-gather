@@ -9,7 +9,8 @@ import java.util.Set;
 /**
  * Which natural overworld blocks v1 breaks for which item, and what each costs. This is the one hand-made table of the
  * gatherer: it is not a recipe list (recipes come from the game) but the set of blocks the bot is allowed to go out and
- * break, with the item each drops without Silk Touch. What tool each needs is asked of the game.
+ * break, with the item each drops without Silk Touch. What tool each needs is asked of the game. {@link #ENTITIES} is
+ * the same for items taken from a mob.
  *
  * <p>Costs are in "crafts" (one crafting action = 1): about what a block takes to find, reach and break, per item.
  */
@@ -67,7 +68,48 @@ public final class Sources {
         new Natural("fern", "wheat_seeds", 0.125, 0.3), new Natural("large_fern", "wheat_seeds", 0.125, 0.3),
         // obsidian: not gone looking for but made, water on a lava pool (Step.Obsidian); the cost is the pour and the
         // 9.4 s a block with a diamond pickaxe. The row is here so that its tools are asked of the game like the others'
-        new Natural(Planner.OBSIDIAN, Planner.OBSIDIAN, 1, 20));
+        new Natural(Planner.OBSIDIAN, Planner.OBSIDIAN, 1, 20),
+        // the leaves blocks themselves (SHEARED); (a cost under 1.5 would have leaf litter smelted from them)
+        n("oak_leaves", 1.5), n("birch_leaves", 1.5), n("spruce_leaves", 1.5), n("jungle_leaves", 2), n("acacia_leaves", 2),
+        n("dark_oak_leaves", 2), n("mangrove_leaves", 2.5), n("cherry_leaves", 2.5), n("pale_oak_leaves", 2.5),
+        n("azalea_leaves", 5), n("flowering_azalea_leaves", 6));
+
+    /**
+     * Items that are a block only shears get out whole (the hand gets saplings and sticks from it, and the game does
+     * not call shears the block's "right tool"): the source asks for shears, which the plan makes when none are had.
+     */
+    public static final Set<String> SHEARED = Set.of("oak_leaves", "birch_leaves", "spruce_leaves", "jungle_leaves",
+        "acacia_leaves", "dark_oak_leaves", "mangrove_leaves", "cherry_leaves", "pale_oak_leaves", "azalea_leaves",
+        "flowering_azalea_leaves");
+    /** The log of the trees a leaves block grows on (the tree scan looks for trunks); null: azalea, on oak trunks of its own. */
+    public static String trunkOf(String leaves) {
+        return !SHEARED.contains(leaves) || leaves.endsWith("azalea_leaves") ? null : leaves.replace("_leaves", "_log");
+    }
+
+    /** -Dmcbc.shears=on. Off by default: no source for a leaves block, and nothing below or in the gather run differs. */
+    public static boolean shearsOn() { return !"off".equalsIgnoreCase(System.getProperty("mcbc.shears", "on")); }
+
+    /** Plants that shears take whole, so no seeds drop from them. */
+    private static final Set<String> SHEARS_TAKE_PLANT = Set.of("short_grass", "tall_grass", "fern", "large_fern");
+
+    /**
+     * Whether breaking {@code step}'s blocks with {@code held} in hand loses the drop the step is after, though the item
+     * breaks them as fast or faster (so the miner would pick it): shears where a chance drop is wanted from leaves or
+     * grass (saplings, apples, seeds), a hoe where the leaves themselves are wanted (an enchanted one beats shears).
+     */
+    public static boolean spoils(Source step, String held) {
+        if (!shearsOn()) return false;
+        if (SHEARED.contains(step.item())) return held.endsWith("_hoe");
+        if (!held.equals("shears") || !CHANCE.contains(step.item())) return false;
+        for (String b : step.blocks()) if (SHEARED.contains(b) || SHEARS_TAKE_PLANT.contains(b)) return true;
+        return false;
+    }
+
+    /** How many of a natural block are broken for one {@code item} (200 oak leaves for an apple). */
+    static double blocksPerItem(String block, String item) {
+        for (Natural n : NATURAL) if (n.block.equals(block) && n.drops.equals(item)) return 1 / n.perBlock;
+        return 1;
+    }
 
     /** Raw items mined deep down: a broken pickaxe there costs a climb to the surface, so the plan makes a spare. */
     public static final Set<String> DEEP = Set.of("redstone", "lapis_lazuli", "raw_gold", "diamond");
@@ -92,7 +134,7 @@ public final class Sources {
      * the two falls is in the loot table and not in the block, so the tools stand here. Webs lie deep, so a plan has a pickaxe for the way as well
      * ({@link #WAY}). No wooden sword: it lasts for 29 webs, and a step with a wooden tool counts as digging with a wooden pickaxe.
      */
-    public static final boolean WEBS = "on".equalsIgnoreCase(System.getProperty("mcbc.webs", "off"));
+    public static final boolean WEBS = !"off".equalsIgnoreCase(System.getProperty("mcbc.webs", "on"));
     public static final String WEB = "cobweb";
     /** What a web gives, and what it must be cut with. */
     public static final Map<String, List<String>> WEB_TOOLS = Map.of(WEB, List.of("shears"),
@@ -102,6 +144,24 @@ public final class Sources {
 
     /** Whether {@code src} is webs to cut (and not some other way to string). */
     public static boolean web(Source src) { return src.blocks().size() == 1 && src.blocks().get(0).equals(WEB); }
+
+    /**
+     * (on by default, -Dmcbc.hay=off: not planned) Hay bales, which stand in villages: broken by hand, and each is crafted into 9 wheat. So this one source
+     * gives hay, targets, packed mud and bread.
+     */
+    public static final boolean HAYS = !"off".equalsIgnoreCase(System.getProperty("mcbc.hay", "on"));
+    public static final String HAY = "hay_block";
+
+    /**
+     * (on by default, -Dmcbc.carve=off: not planned) Carved pumpkins (and the lanterns made from them): the game has no recipe for them, a pumpkin is set down
+     * and cut with shears.
+     */
+    public static final boolean CARVES = !"off".equalsIgnoreCase(System.getProperty("mcbc.carve", "on"));
+    public static final Recipe CARVE = Recipe.carve("mcbc:carved_pumpkin", "carved_pumpkin", "pumpkin");
+    public static final List<String> SHEARS = List.of("shears");
+
+    /** Whether {@code src} is hay bales to take. */
+    public static boolean hay(Source src) { return src.blocks().size() == 1 && src.blocks().get(0).equals(HAY); }
 
     /** The tools that would take the other thing from what {@code src} breaks: not to be at hand for it. */
     public static List<String> wrongTools(Source src) {
@@ -125,6 +185,17 @@ public final class Sources {
         n("soul_sand", 3), n("soul_soil", 3), n("basalt", 3), n("blackstone", 4), n("magma_block", 6),
         n("crimson_stem", 5), n("warped_stem", 5), n("shroomlight", 12));
 
+    /** One mob an item is taken from without harming it: the entity, the item, what must be held, cost per item. */
+    public record FromEntity(String entity, String drops, String tool, double cost) { }
+
+    /** White wool only (a sheared sheep gives 1-3); the other colours are crafted from it with a dye. */
+    public static final List<FromEntity> ENTITIES = List.of(new FromEntity("sheep", "white_wool", "shears", 4));
+
+    /** Drops the mob sources unless the switch ({@code -Dmcbc.wool}) is {@code on}: off by default. */
+    public static void mobSwitch(Map<String, Source> sources, String value) {
+        if (!"on".equalsIgnoreCase(value)) sources.values().removeIf(s -> s.entity() != null);
+    }
+
     private static Natural n(String block, double cost) {
         return new Natural(block, block, 1, cost);
     }
@@ -142,20 +213,44 @@ public final class Sources {
         "netherite_scrap", "magma_block", "nether_bricks", "nether_brick", "end_stone", "chorus_fruit", "purpur_block",
         "shroomlight", "crying_obsidian", "warped_wart_block", "nether_wart_block", "gilded_blackstone", "nether_gold_ore");
 
+    /** Before the name of a carried tool with silk touch: stone, ores and the like do not drop what is gathered with it, so it is no such tool. */
+    public static final String SILK = "silk_touch/";
+
+    /** Every block of the source drops the item itself: silk touch changes nothing (obsidian, sandstone). */
+    static boolean sameWithSilk(Source s) { return s.blocks().stream().allMatch(s.item()::equals); }
+
     /**
-     * The sources for every item the natural blocks drop, given what the game says each block needs held
-     * ({@code toolsFor}: block -> items that are the right tool for it; empty or absent = the hand will do).
+     * What is carried, as the planner is to count it: the pickaxes of {@code silk} (name -> how many of them have silk touch)
+     * under a name of their own ({@link #SILK}). One the goal asks for stays: it is wanted as it is.
      */
-    public static Map<String, Source> sources(Map<String, List<String>> toolsFor) { return sources(toolsFor, WEBS); }
+    public static Map<String, Integer> silkApart(Map<String, Integer> have, Map<String, Integer> silk, java.util.Set<String> goal) {
+        if (silk.isEmpty()) return have;
+        Map<String, Integer> out = new LinkedHashMap<>(have);
+        for (var e : silk.entrySet()) {
+            if (!e.getKey().endsWith("_pickaxe") || goal.contains(e.getKey())) continue;
+            int plain = have.getOrDefault(e.getKey(), 0) - e.getValue();
+            if (plain > 0) out.put(e.getKey(), plain); else out.remove(e.getKey());
+            out.put(SILK + e.getKey(), e.getValue());
+        }
+        return out;
+    }
 
-    static Map<String, Source> sources(Map<String, List<String>> toolsFor, boolean webs) { return sources(NATURAL, toolsFor, webs); }
+    /**
+     * The sources for every item the natural blocks drop and the mobs of {@link #ENTITIES} give, given what the game
+     * says each block needs held ({@code toolsFor}: block -> items that are the right tool for it; empty or absent =
+     * the hand will do).
+     */
+    public static Map<String, Source> sources(Map<String, List<String>> toolsFor) { return sources(toolsFor, WEBS, HAYS); }
 
-    /** The same for the Nether's blocks (no mineshafts there, so no webs). */
-    public static Map<String, Source> nether(Map<String, List<String>> toolsFor) { return sources(NETHER, toolsFor, false); }
+    static Map<String, Source> sources(Map<String, List<String>> toolsFor, boolean webs, boolean hay) { return sources(NATURAL, toolsFor, webs, hay); }
 
-    private static Map<String, Source> sources(List<Natural> natural, Map<String, List<String>> toolsFor, boolean webs) {
+    /** The same for the Nether's blocks (no mineshafts there, so no webs, and no villages, so no hay). */
+    public static Map<String, Source> nether(Map<String, List<String>> toolsFor) { return sources(NETHER, toolsFor, false, false); }
+
+    private static Map<String, Source> sources(List<Natural> natural, Map<String, List<String>> toolsFor, boolean webs, boolean hay) {
         Map<String, List<Natural>> byItem = new LinkedHashMap<>();
-        for (Natural n : natural) byItem.computeIfAbsent(n.drops, k -> new ArrayList<>()).add(n);
+        boolean shears = shearsOn();
+        for (Natural n : natural) if (shears || !SHEARED.contains(n.drops)) byItem.computeIfAbsent(n.drops, k -> new ArrayList<>()).add(n);
         Map<String, Source> out = new LinkedHashMap<>();
         for (var e : byItem.entrySet()) {
             // one source per item: its blocks, a tool that works on every one of them that needs one (the bot may come
@@ -174,9 +269,12 @@ public final class Sources {
             }
             if (tools == null) tools = List.of();
             if (CAVE.contains(e.getKey())) tools = DIGGING;
+            if (SHEARED.contains(e.getKey())) tools = List.of("shears");
             out.put(e.getKey(), new Source(e.getKey(), blocks, tools, cost));
         }
         if (webs) for (String item : List.of(WEB, "string")) out.put(item, new Source(item, List.of(WEB), WEB_TOOLS.get(item), 25));
+        if (hay) out.put(HAY, new Source(HAY, List.of(HAY), List.of(), 20));
+        for (FromEntity e : ENTITIES) out.put(e.drops, new Source(e.drops, List.of(), List.of(e.tool), e.cost, e.entity));
         return out;
     }
 }

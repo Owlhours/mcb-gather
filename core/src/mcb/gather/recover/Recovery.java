@@ -117,8 +117,11 @@ public final class Recovery {
             return switch (s) {
                 case null -> null;
                 case Step.Gather g -> new Aside(new TreeSet<>(g.anyOf()), Set.of(), null);
+                case Step.Hunt h -> new Aside(Set.of(h.item()), Set.of(), null);
+                case Step.Strip sp -> new Aside(Set.of(), Set.of(sp.recipe().id()), null);
                 case Step.Craft c -> new Aside(Set.of(), Set.of(c.recipe().id()), null);
                 case Step.Smelt m -> new Aside(Set.of(), Set.of(m.recipe().id()), null);
+                case Step.Harden h -> new Aside(Set.of(), Set.of(h.recipe().id()), null);
                 case Step.Take t -> new Aside(Set.of(), Set.of(), t.item());
                 case Step.Fill f -> new Aside(Set.of(), Set.of("fill"), null);
                 case Step.Obsidian o -> new Aside(Set.of(mcb.gather.Planner.OBSIDIAN), Set.of(), null);
@@ -149,6 +152,10 @@ public final class Recovery {
     /** Every item a plan can be about. */
     private final Set<String> known;
     private Planner planner, full;
+    /** The caller's own planner: asked with while nothing is set aside. */
+    private Planner own;
+    /** What the caller found out can't be had at all, and why. */
+    private final Map<String, String> gone = new LinkedHashMap<>();
     private long until;
     private int deaths;
 
@@ -163,6 +170,16 @@ public final class Recovery {
         this.limits = limits;
         this.known = new TreeSet<>(sources.keySet());
         for (Recipe r : recipes) known.add(r.output());
+    }
+
+    /** The caller's own planner: while nothing is set aside, {@link Plans} is asked with this very one (the caller may know more ways to plan with it). */
+    public Recovery own(Planner p) { own = p; built = null; return this; }
+
+    /** The run gave up on {@code item} for good ({@link Planner#without}), {@code p} is its own planner from now on: no way on plans for it any more. */
+    public void gone(String item, String why, Planner p) {
+        gone.put(item, why);
+        full = null;
+        own(p);
     }
 
     /** The raw items, recipes and stored items the plans do without now. */
@@ -201,7 +218,7 @@ public final class Recovery {
         for (var e : tried.entrySet()) {
             if (e.getKey().stream().noneMatch(items::contains)) continue;
             if (left < 0) {
-                if (full == null) full = new Planner(recipes, sources, fuel);
+                if (full == null) full = without(Set.of(), true);
                 left = Progress.left(plans.plan(full, known));   // (as if storage were empty: it may name what it does not give)
             }
             if (!more && left >= e.getValue().low - 1e-6) continue;
@@ -362,7 +379,7 @@ public final class Recovery {
 
     private Plan plan(Plans plans, Set<Aside> without) {
         if (planner == null || !without.equals(built)) {
-            planner = without(without, true);
+            planner = without.isEmpty() && own != null ? own : without(without, true);
             built = new LinkedHashSet<>(without);
         }
         Set<String> notStored = new TreeSet<>();
@@ -378,6 +395,8 @@ public final class Recovery {
         Map<String, Source> s = new LinkedHashMap<>(sources);
         Set<String> no = new TreeSet<>();
         for (Aside a : without) { s.keySet().removeAll(a.sources); no.addAll(a.recipes); }
-        return new Planner(recipes.stream().filter(r -> !no.contains(r.id()) && (smelting || r.station() != Recipe.Station.FURNACE)).toList(), s, fuel);
+        Planner p = new Planner(recipes.stream().filter(r -> !no.contains(r.id()) && (smelting || r.station() != Recipe.Station.FURNACE)).toList(), s, fuel);
+        for (var e : gone.entrySet()) p = p.without(e.getKey(), e.getValue());
+        return p;
     }
 }

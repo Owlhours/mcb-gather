@@ -8,6 +8,7 @@ import java.util.TreeSet;
 import mcb.gather.Plan;
 import mcb.gather.Step;
 import mcb.gather.recover.Failure;
+import mcb.gather.recover.NoGain;
 import mcb.gather.recover.Progress;
 import mcb.gather.recover.Recovery;
 import mcb.gather.recover.SmallSteps;
@@ -38,6 +39,9 @@ final class Recover {
     private final Progress progress = new Progress();
     private final SmallSteps small = new SmallSteps();
     private final Standstill still = new Standstill();
+    private final NoGain noGain = new NoGain();
+    /** What the run gave up hunting for, and why. */
+    private final Map<String, String> gone = new java.util.LinkedHashMap<>();
     /** The run's own time, in ms: ticks it was at work, so that neither a pause nor a slow game counts. */
     private long clock;
     private Map<String, Integer> goal, seenHave, before = Map.of();
@@ -58,7 +62,28 @@ final class Recover {
         failure = null;
     }
 
-    private Recovery fresh() { return new Recovery(run.facts.list, run.facts.planner.sources(), run.facts.fuel); }
+    private Recovery fresh() {
+        Recovery r = new Recovery(run.facts.list, run.facts.planner.sources(), run.facts.fuel).own(run.ownPlanner());
+        gone.forEach((i, why) -> r.gone(i, why, run.ownPlanner()));
+        return r;
+    }
+
+    /** The run gave up on {@code item} for good (no sheep): the ways on do not send it out for that again. */
+    void gone(String item, String why) {
+        gone.put(item, why);
+        if (rules != null) rules.gone(item, why, run.ownPlanner());
+    }
+
+    /** It came home and something was missing again. */
+    void homeShort() { noGain.homeShort(); }
+
+    /** The start of a round: why the run is to end, having got nowhere for too long; null: it goes on. Only with the rules on. */
+    String noFurther(Minecraft mc) {
+        if (rules == null) return null;
+        look(mc);
+        String why = noGain.round(left, rules.without(), clock);
+        return why == null || failure == null ? why : why + "; last: " + failure.text();
+    }
 
     Step step() { return step; }
 
@@ -76,6 +101,8 @@ final class Recover {
         List<Set<String>> read = new ArrayList<>();
         return (planner, notStored) -> {
             if (read.isEmpty()) { read.add(run.stationsNear(mc)); read.add(run.seen(mc)); }
+            // (nothing set aside: the run's own plan, with all it knows of loads, colours and hunts given up)
+            if (planner == run.ownPlanner() && notStored.isEmpty()) return run.ownPlan(mc, read.get(0), read.get(1));
             return run.plan(mc, planner, notStored, read.get(0), read.get(1));
         };
     }
@@ -151,11 +178,16 @@ final class Recover {
         return failed(mc, failure, at);
     }
 
+    /** The same goal with a few more on top, as after each way home that took some: no new goal (it could go on so for ever). */
+    private static boolean more(Map<String, Integer> g, Map<String, Integer> before) {
+        return g.keySet().equals(before.keySet()) && before.entrySet().stream().allMatch(e -> g.get(e.getKey()) >= e.getValue());
+    }
+
     /** The work left now, with the stations at hand and everything in sight; planned again only when what is carried has changed. */
     private void look(Minecraft mc) {
-        Map<String, Integer> have = GatherRun.carried(mc.player);
+        Map<String, Integer> have = run.haveWithCaches(mc);
         Map<String, Integer> g = Map.copyOf(run.goal);
-        if (!g.equals(goal)) { if (goal != null) progress.restart(); goal = g; seenHave = null; }
+        if (!g.equals(goal)) { if (goal != null) { progress.restart(); if (!more(g, goal)) noGain.restart(); } goal = g; seenHave = null; }
         if (have.equals(seenHave)) return;
         seenHave = have;
         left = Progress.left(run.ahead(mc));

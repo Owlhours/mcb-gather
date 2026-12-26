@@ -33,6 +33,8 @@ final class GatherBaritone {
     static void allowPlace(boolean on) { }
     static void throwaway(List<Item> items) { }
     static void cancel() { }
+    static boolean held;
+    static void hold(boolean on) { held = on; }
 
     static final class Saved {
         static Saved apply(List<Block> keep) { return new Saved(); }

@@ -50,7 +50,7 @@ public final class TempBlocks {
         }
         if (dirt >= n) return goal;
         boolean pick = false;
-        for (String k : have.keySet()) if (k.endsWith("_pickaxe")) pick = true;
+        for (String k : have.keySet()) if (k.endsWith("_pickaxe") && !k.startsWith(Sources.SILK)) pick = true;
         boolean noDirt = !seen.contains("grass_block") && !seen.contains("dirt");
         // (sticky: once cobblestone, it stays so, so the two kinds don't take turns)
         String kind = ("cobblestone".equals(now) || cob >= n || cob > dirt || noDirt || (below && pick)) ? "cobblestone" : "dirt";

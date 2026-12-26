@@ -13,6 +13,8 @@ final class GatherWalk {
     static void getTo(BlockPos p) { if (OwnWalk.ON) OwnWalk.getTo(p); else GatherBaritone.getTo(p); }
     static void walkNear(BlockPos p, int range) { if (OwnWalk.ON) OwnWalk.walkNear(p, range); else GatherBaritone.walkNear(p, range); }
     static void walkInReach(BlockPos p) { if (OwnWalk.ON) OwnWalk.walkInReach(p); else GatherBaritone.walkNear(p, 2); }
+    /** Into that very cell (a dropped item to pick up). The own walker's range 0 is "within 2.5 of it", which picks nothing up. */
+    static void walkTo(BlockPos p) { if (OwnWalk.ON) OwnWalk.walkTo(p); else GatherBaritone.walkNear(p, 0); }
     static void walkXZ(int x, int z) { if (OwnWalk.ON) OwnWalk.walkXZ(x, z); else GatherBaritone.walkXZ(x, z); }
     static boolean walking() { return OwnWalk.ON ? OwnWalk.walking() : GatherBaritone.walking(); }
     static boolean pathing() { return OwnWalk.ON ? OwnWalk.pathing() || GatherBaritone.pathing() : GatherBaritone.pathing(); }

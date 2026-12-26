@@ -118,6 +118,7 @@ public final class SeedMap {
         for (var e : new ArrayList<>(out.entrySet()))   // a tree's leaves grow where its trunk does (saplings, apples)
             if (e.getKey().endsWith("_log")) out.put(e.getKey().replace("_log", "_leaves"), e.getValue());
         out.put("sand", new HashSet<>(Set.of("desert", "beach", "snowy_beach")));
+        out.put("sheep", new HashSet<>(Set.of("plains", "sunflower_plains", "meadow")));   // (not a block: ShearAction)
         out.put("red_sand", new HashSet<>(Set.of("badlands", "eroded_badlands", "wooded_badlands")));
         Set<String> mountains = Set.of("cherry_grove", "frozen_peaks", "grove", "jagged_peaks", "meadow", "snowy_slopes", "stony_peaks",
             "windswept_forest", "windswept_gravelly_hills", "windswept_hills");   // where emerald ore generates
@@ -159,6 +160,8 @@ public final class SeedMap {
         hand(out, "calcite", "stony_peaks");
         hand(out, "pale_moss_block", "pale_garden");
         for (String f : new String[] {"azalea", "flowering_azalea", "spore_blossom", "big_dripleaf", "rooted_dirt"}) hand(out, f, "lush_caves");
+        // (azalea trees stand over lush caves; no biome's tree features list them)
+        if (mcb.gather.Sources.shearsOn()) for (String f : new String[] {"azalea_leaves", "flowering_azalea_leaves"}) hand(out, f, "lush_caves");
         hand(out, "pointed_dripstone", "dripstone_caves");
         hand(out, "dripstone_block", "dripstone_caves");
         hand(out, "sulfur", "sulfur_caves");
@@ -230,6 +233,28 @@ public final class SeedMap {
             }
             return false;
         };
+    }
+
+    /** The biomes villages begin in (tags has_structure/village_*). */
+    private static final Set<String> VILLAGE = Set.of("plains", "meadow", "desert", "savanna", "snowy_plains", "taiga");
+
+    /**
+     * For {@link TreeScan}: the chunks {x, z} within {@code radius} blocks where the seed and the biome allow a village, nearest first.
+     * Empty when no seed is known.
+     */
+    static List<int[]> villages(Minecraft mc, int x0, int z0, int radius) {
+        if (!enabled) return List.of();
+        World w;
+        try { w = world(mc); } catch (RuntimeException e) { return List.of(); }
+        if (w == null) return List.of();
+        List<int[]> out = new ArrayList<>();
+        for (int[] c : mcb.gather.Villages.near(w.seed, x0 >> 4, z0 >> 4, radius >> 4)) {
+            for (int y : HEIGHTS) {
+                Holder<Biome> h = w.source.getNoiseBiome((c[0] << 2) + 2, y >> 2, (c[1] << 2) + 2, w.sampler);
+                if (VILLAGE.contains(h.unwrapKey().map(key -> key.identifier().getPath()).orElse("?"))) { out.add(c); break; }
+            }
+        }
+        return out;
     }
 
     /** One place to try: block x z, the biome there, its distance from where the search started. */

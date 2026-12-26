@@ -114,13 +114,17 @@ public final class Chests {
         return m.slots.size() - 36;
     }
 
-    /** The container's plain ({@link SupplyStock#plain}) contents as the open menu shows them. */
+    /** Whether the bot may take it: anything in a supply chest, those are entirely for the bot; of every chest there is
+     *  ({@link Storage#takeAll}) only what is {@link SupplyStock#plain}. */
+    public static boolean usable(ItemStack s) { return !Storage.takeAll() || SupplyStock.plain(s); }
+
+    /** The container's contents that may be taken ({@link #usable}) as the open menu shows them. */
     static Map<Item, Integer> contents(AbstractContainerMenu m) {
         Map<Item, Integer> out = new HashMap<>();
         int n = boxSlots(m);
         for (int i = 0; i < n; i++) {
             ItemStack s = m.getSlot(i).getItem();
-            if (!s.isEmpty() && SupplyStock.plain(s)) out.merge(s.getItem(), s.getCount(), Integer::sum);
+            if (!s.isEmpty() && usable(s)) out.merge(s.getItem(), s.getCount(), Integer::sum);
         }
         return out;
     }
@@ -128,7 +132,7 @@ public final class Chests {
     /** How many of {@code item} the slots [a, b) of the menu hold. */
     static int count(AbstractContainerMenu m, int a, int b, Item item) {
         int n = 0;
-        for (int i = a; i < b; i++) { ItemStack s = m.getSlot(i).getItem(); if (s.is(item) && SupplyStock.plain(s)) n += s.getCount(); }
+        for (int i = a; i < b; i++) { ItemStack s = m.getSlot(i).getItem(); if (s.is(item) && usable(s)) n += s.getCount(); }
         return n;
     }
 
@@ -173,9 +177,11 @@ public final class Chests {
      */
     static int move(Minecraft mc, AbstractContainerMenu m, int fa, int fb, int ta, int tb, Item item, int k) {
         int moved = 0;
-        for (int i = fa; i < fb && moved < k; i++) {
+        // (a named one or a full shulker box only when the plain ones are used up)
+        for (int j = fa; j < fb + (fb - fa) && moved < k; j++) {
+            int i = j < fb ? j : j - (fb - fa);
             ItemStack s = m.getSlot(i).getItem();
-            if (!s.is(item) || !SupplyStock.plain(s)) continue;
+            if (!s.is(item) || !usable(s) || j < fb && !SupplyStock.plain(s)) continue;
             int want = k - moved;
             if (s.getCount() <= want) {
                 int before = count(m, ta, tb, item);
@@ -196,7 +202,7 @@ public final class Chests {
             if (!m.getCarried().isEmpty()) click(mc, m, i, 0, ContainerInput.PICKUP);
             if (!m.getCarried().isEmpty()) {
                 // the source slot took something else meanwhile: any empty slot on the source side
-                for (int j = fa; j < fb && !m.getCarried().isEmpty(); j++) if (m.getSlot(j).getItem().isEmpty()) click(mc, m, j, 0, ContainerInput.PICKUP);
+                for (int q = fa; q < fb && !m.getCarried().isEmpty(); q++) if (m.getSlot(q).getItem().isEmpty()) click(mc, m, q, 0, ContainerInput.PICKUP);
             }
             break;
         }

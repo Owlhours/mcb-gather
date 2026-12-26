@@ -16,9 +16,9 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.Test;
 
-/** A shulker box with things in it, or an item with a name, is the player's own: not building material. */
+/** A supply chest is entirely for the bot : a full shulker box or a named item counts and may be taken, after the plain ones. */
 class FilledBoxTest {
-    @Test void aFilledShulkerBoxStaysWhereItIs() {
+    @Test void aFilledShulkerBoxIsTakenLast() {
         Client c = new Client();
         BlockPos at = new BlockPos(2, 64, 0);
         var box = c.chest(at);
@@ -30,9 +30,11 @@ class FilledBoxTest {
         st.boxes.add(new Storage.Box(at, null, "chest"));
         GatherRun r = c.run(new BlockPos(0, 64, 0), Map.of("shulker_box", 1), st);
         c.play(Client.action(r, "SurveyAction"), 100);
-        assertEquals(1, st.boxes.get(0).count(Items.SHULKER_BOX));
+        assertEquals(2, st.boxes.get(0).count(Items.SHULKER_BOX));
         assertEquals("ok", c.play(Client.action(r, "HaulAction", Map.of(Items.SHULKER_BOX, 1), null), 100));
         assertTrue(ItemStack.matches(full, box.getItem(0)), "the filled one was taken");
         assertTrue(box.getItem(1).isEmpty());
+        assertEquals("ok", c.play(Client.action(r, "HaulAction", Map.of(Items.SHULKER_BOX, 1), null), 100));
+        assertTrue(box.getItem(0).isEmpty(), "the filled one is for the bot too");
     }
 }

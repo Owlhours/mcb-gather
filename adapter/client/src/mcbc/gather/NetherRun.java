@@ -89,8 +89,11 @@ public final class NetherRun {
     private boolean homeward;
 
     /** {@link Mode#GATHER}: what for, and why it went home (null: with all of it). */
-    private String want;
-    private int wanted;
+    private Map<String, Integer> wants;
+    /** A build's trip: the portal is not put into this box, and this is told how the trip ended (why it came home, or null) if the build may go on. */
+    private BlockPos keepFrom, keepTo;
+    private java.util.function.Consumer<String> after;
+    private boolean stopped;
     private String homeWhy;
     /** The gathering run while it has the player; its last one stays for the reports. */
     private GatherRun outside;
@@ -106,11 +109,11 @@ public final class NetherRun {
     // ------------------------------------------------------------------------------------------------ start and end
 
     /** Starts; null, or why it can't. */
-    public static String start(Minecraft mc, Mode mode) { return start(mc, mode, null, 0, 1); }
+    public static String start(Minecraft mc, Mode mode) { return start(mc, mode, Map.of(), 1, null, null, null); }
 
     /** Fights for blaze rods in a room that stands already, from the cell the player is in ({@link BlazeRun}). Null, or why it can't start. */
     public static String startBlazes(Minecraft mc, int rods) {
-        if (current != null || GatherRun.current != null || mcbc.GatherBridge.gathering() || !mcbc.McbcPort.jobState().equals("NONE") && !mcbc.McbcPort.jobState().equals("DONE"))
+        if (current != null || GatherRun.current != null || FarmRun.active() || mcbc.GatherBridge.gathering() || !mcbc.McbcPort.jobState().equals("NONE") && !mcbc.McbcPort.jobState().equals("DONE"))
             return "something is already running; /mcbc stop first";
         if (mc.player == null || mc.level == null) return "not in a world";
         String lack = BlazeRun.lacks(mc);
@@ -129,23 +132,28 @@ public final class NetherRun {
     /** To the Nether for {@code n} of {@code item} (carried in all) and home with them; null, or why it can't. */
     public static String gather(Minecraft mc, String item, int n) {
         String id = item.replace("minecraft:", ""), why = NetherLimits.refusal(id);
-        return why != null ? why : start(mc, Mode.GATHER, id, n, 2);
+        return why != null ? why : start(mc, Mode.GATHER, new LinkedHashMap<>(Map.of(id, n)), 2, null, null, null);
+    }
+
+    /** A build's trip for all of {@code wants} (item -> carried in all); the portal stays out of the box. Null, or why it can't. */
+    static String forBuild(Minecraft mc, Map<String, Integer> wants, BlockPos keepFrom, BlockPos keepTo, java.util.function.Consumer<String> after) {
+        for (String item : wants.keySet()) { String why = NetherLimits.refusal(item); if (why != null) return why; }
+        return start(mc, Mode.GATHER, wants, 2, keepFrom, keepTo, after);
     }
 
     /** {@code kits}: how often what is missing may be gathered first. */
-    private static String start(Minecraft mc, Mode mode, String item, int n, int kits) {
-        if (current != null || GatherRun.current != null || mcbc.GatherBridge.gathering() || !mcbc.McbcPort.jobState().equals("NONE") && !mcbc.McbcPort.jobState().equals("DONE"))
+    private static String start(Minecraft mc, Mode mode, Map<String, Integer> wants, int kits, BlockPos keepFrom, BlockPos keepTo, java.util.function.Consumer<String> after) {
+        if (current != null || GatherRun.current != null || FarmRun.active() || mcbc.GatherBridge.gathering() || !mcbc.McbcPort.jobState().equals("NONE") && !mcbc.McbcPort.jobState().equals("DONE"))
             return "something is already running; /mcbc stop first";
         if (!mcbc.Baritones.present()) return "this needs Baritone";
         if (mc.player == null || mc.level == null) return "not in a world";
         if (mc.level.dimension() != Level.OVERWORLD) return "start it in the overworld";
         if (mode == Mode.GATHER) {
             if (mc.level.getDifficulty() != net.minecraft.world.Difficulty.PEACEFUL) return "gathering in the Nether is for peaceful worlds only so far (/difficulty peaceful)";
-            if (GatherRun.count(mc.player, GameFacts.item(item)) >= n) return "there are " + n + " " + item + " carried already";
-            String u = GatherRun.netherUnable(mc, item, n);
-            if (u != null) return u;
+            if (have(mc.player, wants)) return "there are " + wants + " carried already";
+            for (var e : wants.entrySet()) { String u = GatherRun.netherUnable(mc, e.getKey(), e.getValue()); if (u != null) return u; }
         }
-        String lack = lacks(mc, mode, item, n);
+        String lack = lacks(mc, mode, wants);
         if (lack != null && kits == 0) return "the kit is short: " + lack;
         if (lack != null) {   // gathered first; then it starts again from here, with the kit
             Map<String, Integer> goal = new LinkedHashMap<>();
@@ -154,17 +162,19 @@ public final class NetherRun {
             goal.put("cobblestone", mode == Mode.PORTAL ? 24 : 224);
             goal.put("dirt", 32);   // pillars and fillings
             if (lack.equals(NO_PICKAXE)) goal.put("stone_pickaxe", 1);   // (short of obsidian there is one from getting it)
-            int uses = mode != Mode.GATHER || GatherRun.count(mc.player, Items.OBSIDIAN) < 10 ? 0 : NetherLimits.usesNeeded(item, n) - pickaxeUses(mc.player);
+            int uses = mode != Mode.GATHER || GatherRun.count(mc.player, Items.OBSIDIAN) < 10 ? 0 : usesNeeded(wants) - pickaxeUses(mc.player);
             if (uses > 0) goal.put("stone_pickaxe", GatherRun.count(mc.player, Items.STONE_PICKAXE) + Math.min(STONE_MOST, (uses + STONE_USES - 1) / STONE_USES));
             return GatherRun.kit(mc, "nether-kit", goal, () -> {
-                String why = start(mc, mode, item, n, kits - 1);
+                String why = start(mc, mode, wants, kits - 1, keepFrom, keepTo, after);
                 if (why != null) McbcMod.event("nether: not started after the kit: " + why);
                 return why;
             });
         }
         NetherRun r = new NetherRun(mode);
-        r.want = item;
-        r.wanted = n;
+        r.wants = wants;
+        r.keepFrom = keepFrom;
+        r.keepTo = keepTo;
+        r.after = after;
         current = r;
         BlockPos p = mc.player.blockPosition();
         mcbc.record.Recorder.gatherStart(mc, "nether-" + mode.name().toLowerCase(Locale.ROOT), new int[] {p.getX(), p.getY(), p.getZ()}, new int[] {1, 1, 1}, Map.of());
@@ -189,7 +199,7 @@ public final class NetherRun {
         return GatherRun.current == null && last != null && (GatherRun.last == null || last.endMs >= GatherRun.last.endMs) ? last : null;
     }
 
-    public void stop(Minecraft mc, String why) { end(mc, false, why); }
+    public void stop(Minecraft mc, String why) { stopped = true; end(mc, false, why); }
 
     private void end(Minecraft mc, boolean ok, String why) {
         GatherRun g = outside;
@@ -214,6 +224,24 @@ public final class NetherRun {
         done = true;
         last = this;
         current = null;
+        // (a build waits for this trip: it goes on from the overworld, never when the player ended it or died)
+        if (after != null && !stopped && mc.player != null && mc.level != null && !mc.player.isDeadOrDying() && mc.level.dimension() == Level.OVERWORLD) after.accept(ok ? null : homeWhy != null ? homeWhy : why);
+    }
+
+    private static boolean have(LocalPlayer p, Map<String, Integer> wants) {
+        return wants.entrySet().stream().allMatch(e -> GatherRun.count(p, GameFacts.item(e.getKey())) >= e.getValue());
+    }
+
+    private static String counted(LocalPlayer p, Map<String, Integer> wants) {
+        List<String> out = new ArrayList<>();
+        wants.forEach((k, n) -> out.add(GatherRun.count(p, GameFacts.item(k)) + " of " + n + " " + k));
+        return String.join(", ", out);
+    }
+
+    private static int usesNeeded(Map<String, Integer> wants) {
+        int uses = 0;
+        for (var e : wants.entrySet()) uses += NetherLimits.usesNeeded(e.getKey(), e.getValue());
+        return uses;
     }
 
     /** What the death screen says killed the player, or null while there is none. */
@@ -281,7 +309,7 @@ public final class NetherRun {
             boolean down = mcbc.Keys.isPressed(k);
             if (!down) heldAtStart.remove(k);
             else if (mc.gui.screen() != null) heldAtStart.add(k);
-            else if (!heldAtStart.contains(k)) { end(mc, false, "you pressed " + k.getName().replace("key.", "")); return; }
+            else if (!heldAtStart.contains(k)) { stopped = true; end(mc, false, "you pressed " + k.getName().replace("key.", "")); return; }
         }
         if (System.currentTimeMillis() - startMs > 40 * 60_000L) { end(mc, false, "40 minutes, still at: " + phase); return; }
         if (blazes != null) {
@@ -293,7 +321,7 @@ public final class NetherRun {
         if (nether != (entries == 1) && !phase.equals("waiting in the portal")) { end(mc, false, "in " + mc.level.dimension().identifier() + " unasked while: " + phase); return; }
         switch (phase) {
             case "kit" -> {
-                String lack = lacks(mc, mode, want, wanted);
+                String lack = lacks(mc, mode, wants);
                 if (lack != null) { end(mc, false, "the kit is short: " + lack); return; }
                 to("site");
             }
@@ -363,7 +391,7 @@ public final class NetherRun {
             case GATHERING -> {   // (the other run has the player: nothing here touches a key or Baritone)
                 if (GatherRun.current != outside) { backHome(mc, homeWhy == null ? "the gathering run is gone" : homeWhy); return; }
                 // (a screen only holds it up, as it does every other part of this run)
-                if (outside.state() == GatherRun.State.PAUSED && outside.pauseReason.startsWith(GatherRun.SCREEN) && mc.gui.screen() == null) outside.resume(mc);
+                if (outside.state() == GatherRun.State.PAUSED && outside.pauseReason.startsWith(OwnerKeys.SCREEN) && mc.gui.screen() == null) outside.resume(mc);
             }
             case "back to the tunnel" -> toTunnel(mc);
             case "opening the tunnel" -> { if (build(mc)) to("through the tunnel"); }
@@ -421,12 +449,12 @@ public final class NetherRun {
         op = null;
         GatherBaritone.cancel();
         GatherBaritone.careful(true);
-        watch = new NetherWatch(plan, tunnelColumn, stepSide, GameFacts.item(want));
+        watch = new NetherWatch(plan, tunnelColumn, stepSide, wants.keySet().stream().map(GameFacts::item).toList());
         BaseGuard.set(watch.guard);
-        note("the Nether portal is closed in; out for " + wanted + " " + want);
+        note("the Nether portal is closed in; out for " + wants);
         to(GATHERING);
         out = true;
-        String why = GatherRun.nether(mc, want, wanted, watch, w -> backHome(mc, w));
+        String why = GatherRun.nether(mc, wants, watch, w -> backHome(mc, w));
         if (why != null) backHome(mc, why); else outside = GatherRun.current;
     }
 
@@ -437,7 +465,7 @@ public final class NetherRun {
         if (mc.player == null || mc.player.isDeadOrDying()) return;   // (step says so; back in the world within its minute it comes here again)
         out = false;
         if (outside != null) phases += outside.rounds;
-        note(GatherRun.count(mc.player, GameFacts.item(want)) + " of " + wanted + " " + want + (why == null ? "" : ": " + why) + "; home");
+        note(counted(mc.player, wants) + (why == null ? "" : ": " + why) + "; home");
         BaseGuard.set(watch.guard);   // (it took it down)
         walks = burnT = 0;
         to("back to the tunnel");
@@ -472,7 +500,7 @@ public final class NetherRun {
         GatherBaritone.inventory(true);
         GatherBaritone.rules(true, true);
         // (what it brings is not put down on the way, unless there is nothing else)
-        if (want.equals("netherrack") && GatherRun.count(p, Items.DIRT) > 0) GatherBaritone.throwaway(List.of(Items.DIRT));
+        if (wants.containsKey("netherrack") && GatherRun.count(p, Items.DIRT) > 0) GatherBaritone.throwaway(List.of(Items.DIRT));
         GatherBaritone.stand(pos(l), false);
     }
 
@@ -490,8 +518,7 @@ public final class NetherRun {
             boolean same = home != null && at.portalCells().equals(home.portalCells());
             String where = same ? "" : " (to another portal: " + at + ")";
             if (mode == Mode.GATHER) {
-                int n = GatherRun.count(p, GameFacts.item(want));
-                end(mc, n >= wanted, "home with " + n + " of " + wanted + " " + want + where + (homeWhy == null ? "" : "; it came back for: " + homeWhy));
+                end(mc, have(p, wants), "home with " + counted(p, wants) + where + (homeWhy == null ? "" : "; it came back for: " + homeWhy));
                 return;
             }
             end(mc, true, "through the portal and back" + where);
@@ -703,13 +730,13 @@ public final class NetherRun {
     }
 
     /** What of the kit is missing, or null. */
-    private static String lacks(Minecraft mc, Mode mode, String item, int n) {
+    private static String lacks(Minecraft mc, Mode mode, Map<String, Integer> wants) {
         LocalPlayer p = mc.player;
         int obs = GatherRun.count(p, Items.OBSIDIAN), cheap = 0, pick = 0;
         for (int i = 0; i < 36; i++) {
             ItemStack s = p.getInventory().getItem(i);
             // (not what it is sent for, which NetherWatch does not count either, nor what would make the shell a fortress to it)
-            if (blastProof(s) && (mode != Mode.GATHER || !GameFacts.id(s.getItem()).equals(item) && !NetherWatch.FORT.contains(Block.byItem(s.getItem())))) cheap += s.getCount();
+            if (blastProof(s) && (mode != Mode.GATHER || !wants.containsKey(GameFacts.id(s.getItem())) && !NetherWatch.FORT.contains(Block.byItem(s.getItem())))) cheap += s.getCount();
             if (GameFacts.id(s.getItem()).endsWith("_pickaxe")) pick++;
         }
         if (current != null) current.note("kit: " + obs + " obsidian, " + cheap + " blast-proof blocks, " + pick + " pickaxes");
@@ -717,7 +744,7 @@ public final class NetherRun {
         if (GatherRun.count(p, Items.FLINT_AND_STEEL) + GatherRun.count(p, Items.FIRE_CHARGE) == 0) return "no flint and steel";
         if (pick == 0) return NO_PICKAXE;
         if (mode == Mode.GATHER) {
-            int uses = pickaxeUses(p), want = NetherLimits.usesNeeded(item, n);
+            int uses = pickaxeUses(p), want = usesNeeded(wants);
             if (uses < Math.min(want, STONE_MOST * STONE_USES)) return "pickaxes for " + uses + " blocks, not " + want;
         }
         int need = mode == Mode.PORTAL ? 12 : mode == Mode.GATHER ? SHELL_BLOCKS + NetherLimits.BLOCKS + 2 : SHELL_BLOCKS;
@@ -779,11 +806,19 @@ public final class NetherRun {
                 if (k == Kind.WATER || k == Kind.LAVA || k == Kind.FLOW || k == Kind.FIRE || k == Kind.UNKNOWN || k == Kind.FIXED || k == Kind.OTHER || k == Kind.PORTAL) { bad = true; break; }
                 if (mc.player.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(pos(w))) && w.y() == q.y0()) { bad = true; break; }
             }
-            if (bad) continue;
+            if (bad || inKept(q)) continue;
             c += cost(mc, q.frameStages().get(0));
             if (c < bc) { bc = c; best = q; }
         }
         return best;
+    }
+
+    /** A portal there would stand in or against the box of the build that waits for this trip. */
+    private boolean inKept(PortalPlan q) {
+        if (keepFrom == null) return false;
+        for (Cell w : q.frameBox()) if (w.x() >= keepFrom.getX() - 2 && w.x() <= keepTo.getX() + 2 && w.z() >= keepFrom.getZ() - 2 && w.z() <= keepTo.getZ() + 2
+            && w.y() >= keepFrom.getY() - 2 && w.y() <= keepTo.getY() + 2) return true;
+        return false;
     }
 
     /** The lit 2x3 portal nearest to a position, within 16. */
@@ -874,9 +909,9 @@ public final class NetherRun {
         if (paused()) m.put("pauseReason", outside.pauseReason);
         if (mode == Mode.GATHER) {
             LocalPlayer p = Minecraft.getInstance().player;
-            m.put("item", want);
-            m.put("wanted", wanted);
-            m.put("carried", p == null ? 0 : GatherRun.count(p, GameFacts.item(want)));
+            m.put("item", String.join(", ", wants.keySet()));
+            m.put("wanted", wants.values().stream().mapToInt(Integer::intValue).sum());
+            m.put("carried", p == null ? 0 : wants.keySet().stream().mapToInt(k -> GatherRun.count(p, GameFacts.item(k))).sum());
             m.put("homeWhy", homeWhy);
             if (outside != null) m.put("gatherLog", new ArrayList<>(outside.log.subList(Math.max(0, outside.log.size() - 80), outside.log.size())));
         }

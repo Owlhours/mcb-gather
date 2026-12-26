@@ -159,9 +159,10 @@ class RecoverTest {
             Client c = new Client();
             c.me.getInventory().add(new ItemStack(Items.OAK_LOG, 4));
             GatherRun r = run(c, HERE.offset(30, 0, 0), new LinkedHashMap<>(Map.of("oak_planks", 4, "dirt", 32)), mode, null, Map.of("dirt", DIRT), GOOD);
-            c.ticks(r, 300);
+            boolean looked = false;
+            for (int i = 0; i < 300; i++) { c.ticks(r, 1); looked |= !mode.equals("off") && (Double) Client.get(Recover.class, "left", Client.get(GatherRun.class, "recover", r)) > 0; }
             assertEquals(0, count(r, "internal error"), mode + r.log);
-            if (!mode.equals("off")) assertTrue((Double) Client.get(Recover.class, "left", Client.get(GatherRun.class, "recover", r)) > 0, "it looked at the work left");
+            assertEquals(!mode.equals("off"), looked, "it looked at the work left");
         }
     }
 
@@ -427,5 +428,50 @@ class RecoverTest {
         assertEquals(1, count(r, "the build could not start; the run gets itself what"), r.log.toString());
         assertEquals(GatherRun.State.RUNNING, r.state);
         assertEquals(Set.of(), ((Recovery) Client.get(Recover.class, "rules", Client.get(GatherRun.class, "recover", r))).without());
+    }
+
+    /** Everything for the build is carried, only a first weapon is wanted (mobs, survival on): the rules said "all there, go home", home said "short: sword", for ever. */
+    @Test void aFirstWeaponThatCannotBeMadeDoesNotHoldTheRun() {
+        Client c = new Client();
+        c.level.difficulty = net.minecraft.world.Difficulty.NORMAL;
+        Client.set(net.minecraft.world.entity.player.Player.class, "foodData", c.me, new net.minecraft.world.food.FoodData());
+        c.me.getInventory().add(new ItemStack(Items.OAK_PLANKS, 4));
+        c.me.getInventory().add(new ItemStack(Items.OAK_LOG, 4));
+        GatherRun r = run(c, HERE, Map.of("oak_planks", 4), "on", GOOD, Recipe.craft("t:sword", true, GatherRun.FIRST_WEAPON, 1, List.of(List.of("oak_log"))));
+        boolean was = mcbc.Config.survivalLaunch;
+        mcbc.Config.survivalLaunch = true;
+        try { assertTrue(builds(c, r, 3000), "round " + r.rounds + r.log.subList(0, Math.min(20, r.log.size()))); }
+        finally { mcbc.Config.survivalLaunch = was; }
+        assertEquals(3, count(r, "failed: unknown recipe t:sword"), r.log.toString());
+        assertEquals(1, count(r, "no first weapon: "), r.log.toString());
+        assertEquals(0, count(r, "short again"), r.log.toString());
+    }
+
+    /** No sheep: the hunt is given up once, for the rules' plans too, and the rest is still got. */
+    @Test void aHuntGivenUpIsNotPlannedAgain() {
+        Client c = new Client();
+        c.level.dim = net.minecraft.world.level.Level.NETHER;
+        c.me.getInventory().add(new ItemStack(Items.SHEARS, 1));
+        c.me.getInventory().add(new ItemStack(Items.OAK_LOG, 1));
+        Source wool = new Source("white_wool", List.of(), List.of("shears"), 4, "sheep");
+        Map<String, Integer> g = new LinkedHashMap<>();
+        g.put("white_wool", 1); g.put("oak_planks", 4);
+        GatherRun r = run(c, HERE.offset(30, 0, 0), g, "on", null, Map.of("white_wool", wool, "oak_log", new Source("oak_log", List.of("oak_log"), List.of(), 1)), GOOD, Recipe.craft("t:shears", true, "shears", 1, List.of(List.of("oak_log"))));
+        c.ticks(r, 5000);
+        assertEquals(1, count(r, "no more hunting for white_wool"), r.log.subList(0, Math.min(20, r.log.size())).toString());
+        assertEquals(4, c.me.getInventory().countItem(Items.OAK_PLANKS), r.log.toString());
+        assertEquals(GatherRun.State.DONE, r.state);
+        assertTrue(c.me.said.get(c.me.said.size() - 1).contains("1 white wool"), c.me.said.toString());
+    }
+
+    /** Whatever makes the rounds go round: they end, and the run says why. */
+    @Test void roundsThatChangeNothingEnd() {
+        Client c = new Client();
+        c.me.getInventory().add(new ItemStack(Items.OAK_LOG, 64));
+        GatherRun r = run(c, HERE.offset(30, 0, 0), Map.of("oak_planks", 4), "on", GOOD);
+        for (int i = 0; i < 1000 && GatherRun.current == r; i++) { Client.set(GatherRun.class, "action", r, null); GatherRun.tick(c.mc); c.me.getInventory().clearOrCountMatchingItems(x -> x.is(Items.OAK_PLANKS), 64, c.me.inventoryMenu.getCraftSlots()); }
+        assertEquals(GatherRun.State.DONE, r.state, "round " + r.rounds);
+        assertEquals(1, count(r, "FAIL got no further in 40 rounds"), r.log.toString());
+        assertTrue(c.me.said.get(c.me.said.size() - 1).contains("got no further"), c.me.said.toString());
     }
 }

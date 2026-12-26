@@ -95,7 +95,7 @@ class ShareSmeltTest {
         Planner p = planner(4, true, true, Recipe.craft("coal", true, "coal", 9, List.of(List.of("coal_block"))));
         Plan plan = p.plan(m("stone", 64), m("cobblestone", 200, "coal_block", 1), PlannerReviewTest.STATIONS, null);
         assertTrue(plan.steps().stream().noneMatch(s -> s instanceof Step.Gather), plan.steps().toString());
-        assertEquals(2, smelts(plan).get(0).loads().size());
+        assertEquals(4, smelts(plan).get(0).loads().size());
     }
 
     @Test void furnacesInStorageAreUsedAlsoWhereNoneCanBeMade() {
@@ -123,14 +123,32 @@ class ShareSmeltTest {
         }
     }
 
+    /** A furnace more is made while it saves more than it costs: 64 items are worth five, 12 two, 1 none. */
+    @Test void theFurnacesWorthMaking() {
+        assertEquals(List.of(1, 2, 2, 3, 4, 8), java.util.stream.IntStream.of(1, 8, 12, 24, 48, 640).mapToObj(n -> Planner.worth(n, 8)).toList());
+        assertEquals(5, Planner.worth(64, 8));
+        assertEquals(1, Planner.worth(640, 1));
+    }
+
+    /** A furnace takes at least 8 of a shared smelt, so none is made for what it would not get. */
+    @Test void noFurnaceIsMadeThatWouldStayEmpty() {
+        for (int n = 1; n <= 40; n++) {
+            GatherSim s = sim(8, m("stone", n), m("cobblestone", n, "coal", 40));
+            s.near.addAll(PlannerReviewTest.STATIONS);
+            s.rounds(null, 40);
+            assertTrue(made(s) <= (n + 7) / 8 - 1, n + ": " + s.log);
+        }
+    }
+
     @Test void aSmallSmeltMakesNoFurnaceMore() {
-        GatherSim s = sim(4, m("stone", 48), m("cobblestone", 48, "coal", 6));
+        GatherSim s = sim(4, m("stone", 5), m("cobblestone", 5, "coal", 2));
         s.near.addAll(PlannerReviewTest.STATIONS);
-        assertEquals(2, s.rounds(null, 20), s.log.toString());
+        s.rounds(null, 20);
+        assertEquals(0, made(s), s.log.toString());
         // but those that stand there are used
         Planner p = planner(4);
         p.furnacesNear = 3;
-        assertEquals(3, smelts(p.plan(m("stone", 48), m("cobblestone", 48, "coal", 6), PlannerReviewTest.STATIONS, null)).get(0).loads().size());
+        assertEquals(3, smelts(p.plan(m("stone", 24), m("cobblestone", 24, "coal", 3), PlannerReviewTest.STATIONS, null)).get(0).loads().size());
         assertEquals(1, smelts(p.plan(m("stone", 5), m("cobblestone", 5, "oak_planks", 10), PlannerReviewTest.STATIONS, null)).get(0).loads().size());
     }
 

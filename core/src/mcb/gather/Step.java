@@ -79,6 +79,14 @@ public sealed interface Step {
     }
 
     /**
+     * Shear {@code entity}s (holding {@code tool}) until {@code count} more of {@code item} are carried: white_wool from
+     * sheep with shears, see {@link Sources#ENTITIES}.
+     */
+    record Hunt(String item, int count, String entity, String tool) implements Step {
+        @Override public String toString() { return "shear " + count + " " + item; }
+    }
+
+    /**
      * Craft {@code recipe} {@code times} times (at a crafting table unless it fits the 2x2 grid). {@code uses}: what the plan uses up for it
      * (item -> count, all slots together): where a slot takes any of several kinds, which ones. The others may be the goal's, or needed later.
      */
@@ -88,6 +96,21 @@ public sealed interface Step {
         public Craft(Recipe recipe, int times) { this(recipe, times, java.util.Map.of()); }
 
         @Override public String toString() { return "craft " + recipe.output() + " x" + times + " (" + (recipe.count() * times) + ")"; }
+    }
+
+    /** Put {@code times} concrete powder into water one at a time and mine the concrete back with a pickaxe ({@link Concrete}). */
+    record Harden(Recipe recipe, int times, java.util.Map<String, Integer> uses) implements Step {
+        public Harden { uses = java.util.Map.copyOf(uses); }
+
+        @Override public String toString() { return "set " + times + " " + recipe.output(); }
+    }
+
+    /** Strip {@code count} items in the world with an axe ({@link Stripping}): {@code recipe}'s one ingredient becomes its output. */
+    record Strip(Recipe recipe, int count) implements Step {
+        /** The plain block that is put down. */
+        public String from() { return recipe.slots().get(0).get(0); }
+
+        @Override public String toString() { return "strip " + count + " " + from(); }
     }
 
     /**

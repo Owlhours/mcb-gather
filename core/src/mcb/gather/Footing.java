@@ -33,6 +33,13 @@ public final class Footing {
         return out;
     }
 
+    /** How many of the carried footing blocks the run can spare: per kind what is above its floor. */
+    public static int spare(Map<String, Integer> have, Map<String, Integer> floors) {
+        int n = 0;
+        for (var e : have.entrySet()) n += Math.max(0, e.getValue() - floors.getOrDefault(key(e.getKey()), 0));
+        return n;
+    }
+
     /** Dirt and the like first, cobblestone (a temporary block builds often need) last. */
     private static int rank(String kind) {
         return switch (kind) {

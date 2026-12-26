@@ -99,7 +99,8 @@ final class GatherSim {
         station(r.station(), c);
         MenuWorkTest.FakeMenu g = r.station() == Recipe.Station.HAND ? MenuWorkTest.FakeMenu.hand() : MenuWorkTest.FakeMenu.table();
         List<Map.Entry<String, Integer>> stacks = new ArrayList<>();
-        for (var e : carried().entrySet()) for (int n = e.getValue(); n > 0; n -= 64) stacks.add(Map.entry(e.getKey(), Math.min(64, n)));
+        // (beds do not stack: 64 of them in one slot lost all but one in the menu)
+        for (var e : carried().entrySet()) for (int n = e.getValue(), max = MenuWorkTest.FakeMenu.max(e.getKey()); n > 0; n -= max) stacks.add(Map.entry(e.getKey(), Math.min(max, n)));
         if (rnd != null) java.util.Collections.shuffle(stacks, rnd);
         // (the inventory has 36 slots; what does not fit and is not used here is left out)
         stacks.sort((a, b) -> Boolean.compare(!c.uses().containsKey(a.getKey()), !c.uses().containsKey(b.getKey())));
@@ -195,9 +196,15 @@ final class GatherSim {
                 } else craft(c.recipe(), c.times(), c.uses(), c);
             } else if (s instanceof Step.Smelt m) smelt(m);
             else if (s instanceof Step.Gather g) { wear.clear(); if (gather0(g) < 0) throw new Broken("no tool for " + g + " in " + carried()); }
+            else if (s instanceof Step.Hunt h) hunt(h);
         }
         reached(plan);
         return plan;
+    }
+
+    private void hunt(Step.Hunt h) {
+        if (has(h.tool()) <= 0) throw new Broken("no tool for " + h + " in " + carried());
+        inv.merge(h.item(), h.count(), Integer::sum);
     }
 
     private int gather0(Step.Gather g) {
@@ -226,6 +233,7 @@ final class GatherSim {
             Step s = plan.first();
             if (s instanceof Step.Take) { for (Step t : plan.steps()) if (t instanceof Step.Take k) take(k); }
             else if (s instanceof Step.Gather g) gather(g, g.count());
+            else if (s instanceof Step.Hunt h) hunt(h);
             else if (s instanceof Step.Craft c) click(c);
             else if (s instanceof Step.Smelt m) smelt(m);
             if (rnd != null && rnd.nextInt(4) == 0) near.clear();   // (it walked away from its stations)

@@ -28,6 +28,8 @@ final class OwnWalk {
     /** Sprint-swim along swim legs (-Dmcbc.swimSprint=off: paddle at the surface with jump held, as before). */
     static final boolean SWIM_SPRINT = !"off".equalsIgnoreCase(System.getProperty("mcbc.swimSprint", "on"));
     static final boolean DIG = !"off".equalsIgnoreCase(System.getProperty("mcbc.ownDig", "on"));
+    /** The walk neither breaks nor places a block, and takes no drop that hurts. */
+    static boolean handsOff;
     private static BotInput input;
     private static boolean installed;
     /** The goal: a cell and a range, or (xzOnly) a column. */
@@ -203,9 +205,20 @@ final class OwnWalk {
         return plan;
     }
 
+    private static int[] noWayKey;
+    private static long noWayAt;
+
+    /** No way from this very cell to this goal: true when that was the answer before too, within a minute. One more try 2 s later (the world may still be
+     *  loading), then the walk is given up, and at once when it is asked for again: the caller asks four times, five plans each, 33 s before the same end. */
+    private static boolean noWay(int[] key, long now) {
+        boolean same = java.util.Arrays.equals(key, noWayKey) && now >= noWayAt && now - noWayAt < 1200;
+        if (!same) { noWayKey = key; noWayAt = now; }
+        return same;
+    }
+
     /** Once per client tick (game thread). */
     static void tick(Minecraft mc) {
-        if (!ON && !OwnMine.FLAG) return;   // (the miner walks with it even when the generic walk is Baritone's)
+        if (!ON && !OwnMine.FLAG && !handsOff) return;   // (the miner walks with it even when the generic walk is Baritone's; a farm harvest, which sets handsOff, likewise)
         if (!active) { if (installed) release(); closeAfter(mc); return; }
         var p = mc.player;
         if (p == null || mc.level == null) { cancel(); return; }
@@ -222,7 +235,7 @@ final class OwnWalk {
         int goalY = xzOnly ? columnY(mc, gx, gz, py) : gy;
         double dxg = gx + 0.5 - p.getX(), dzg = gz + 0.5 - p.getZ();
         boolean nearXZ = range < 0 ? Math.abs(dxg) <= 0.5 && Math.abs(dzg) <= 0.5 : range == 0 ? Math.hypot(dxg, dzg) <= 2.5 : Math.abs(dxg) <= range + 0.5 && Math.abs(dzg) <= range + 0.5;
-        boolean nearY = range < 0 ? Math.abs(goalY - py) <= 1 : range == 0 ? py >= goalY && py <= goalY + 1 : Math.abs(goalY - py) <= range;
+        boolean nearY = range < 0 ? Math.abs(goalY - py) <= 1 && !(handsOff && p.getY() > goalY + 0.5) : range == 0 ? py >= goalY && py <= goalY + 1 : Math.abs(goalY - py) <= range;
         if (round) nearXZ &= WalkPlan.near(px - gx, py - goalY, pz - gz, range);
         if (nearXZ && nearY && p.onGround() && !(gate.busy() && leg != null && idx < leg.length)) {   // (not in a doorway: through it first, and the door closed)
             arrived(); return;
@@ -238,17 +251,31 @@ final class OwnWalk {
             long t0 = System.nanoTime();
             WalkPlan wp = plan(mc);
             wp.now = mc.level.getGameTime();   // (the window cache: a window read within 40 ticks nearby is used again)
-            wp.blocks = footingBlocks(p);
-            wp.hurtDrop = p.getHealth() >= 16 && mc.level.dimension() != net.minecraft.world.level.Level.NETHER ? 6 : 0;   // a drop of up to 6 (3 damage) only from near full health, and only when nothing else is found
+            wp.blocks = handsOff ? 0 : footingBlocks(p);
+            wp.hurtDrop = !handsOff && p.getHealth() >= 16 && mc.level.dimension() != net.minecraft.world.level.Level.NETHER ? 6 : 0;   // a drop of up to 6 (3 damage) only from near full health, and only when nothing else is found
             // (as for Baritone) no digging on a long walk: a shaft down on the way to a far place ends in a cave
-            wp.mineRule = DIG && Math.hypot(gx - px, gz - pz) <= 64 ? GatherRules::mineTicks : null;
+            wp.mineRule = DIG && !handsOff && Math.hypot(gx - px, gz - pz) <= 64 ? GatherRules::mineTicks : null;
             // (out of a hole in powder snow it must be able to dig, however far the goal is)
             if (snowHole != null && Math.hypot(snowHole[0] - px, snowHole[2] - pz) > 16) snowHole = null;
-            if (DIG && wp.mineRule == null && snowHole != null) wp.mineRule = wp.outOfSnow(GatherRules::mineTicks, snowHole[0], snowHole[1], snowHole[2]);
+            if (DIG && !handsOff && wp.mineRule == null && snowHole != null) wp.mineRule = wp.outOfSnow(GatherRules::mineTicks, snowHole[0], snowHole[1], snowHole[2]);
             wp.pillarRule = (x, y, z) -> BaseGuard.mayPlace(new BlockPos(x, y, z));   // as the base guard allows placements (beside the box, outside the base; a fetching run: never in the build box)
             wp.round = round;
             int[] at = held(wp, p, px, py, pz);
-            leg = wp.plan(at[0], py, at[1], gx, goalY, gz, range);
+            leg = null;
+            int spare = spareFooting(p);
+            if (homeward && spare < 4 && wp.blocks >= 4) {
+                // everything is gathered: a block put down now is gathered again, a trip of its own (seen: 5 dirt, 6500 ticks). So first a way without them,
+                // walked or dug where that is quick (dirt, sand; 26 up through stone by hand took longer than the trip)
+                var rule = wp.mineRule; int all = wp.blocks; final int feet = py; final boolean far = rule == null;
+                wp.blocks = spare;
+                if (DIG) wp.mineRule = (x, y, z) -> { if (far && y < feet) return -1; int t = GatherRules.mineTicks(x, y, z); return t > QUICK_DIG ? -1 : t; };
+                leg = wp.plan(at[0], py, at[1], gx, goalY, gz, range);
+                wp.blocks = all; wp.mineRule = rule;
+            }
+            if (leg == null) leg = wp.plan(at[0], py, at[1], gx, goalY, gz, range);
+            // shut in under ground with a goal farther off than that, it could never leave (seen: 90 tries at the foot of a closed shaft, the next tree 75
+            // blocks off). With no way at all it may dig, but nothing below its feet: no shaft down
+            if (leg == null && DIG && wp.mineRule == null) { final int feet = py; wp.mineRule = (x, y, z) -> y < feet ? -1 : GatherRules.mineTicks(x, y, z); leg = wp.plan(at[0], py, at[1], gx, goalY, gz, range); }
             legs++; idx = 1; stuckT = 0; bestD = Double.MAX_VALUE;
             if (VERBOSE) mcbc.McbcMod.LOG.info("[ownwalk] from {},{},{} to {},{},{} range {}: {} ({} cells, arrives {}, {} ms)", px, py, pz, gx, goalY, gz, range, leg == null ? "NO LEG" : "leg", leg == null ? 0 : leg.length, leg != null && leg.arrives, (System.nanoTime() - t0) / 1_000_000);
             if (leg == null && VERBOSE && replans == 2) {
@@ -259,7 +286,13 @@ final class OwnWalk {
                 sb.append(" | guard ").append(bg == null ? "none" : (bg.inBase(px, pz) ? "in base" : "outside base"));
                 mcbc.McbcMod.LOG.info(sb.toString());
             }
-            if (leg == null) { failed++; planT = 40; if (++replans > 4) cancel(); else input.release(); return; }
+            if (leg == null) {
+                failed++; planT = 40;
+                boolean again = noWay(new int[] {px, py, pz, gx, goalY, gz, range}, wp.now);
+                if (++replans > 4 || again) cancel(); else input.release();
+                return;
+            }
+            noWayKey = null;
         }
         // a leg of only the start cell: it stands on the leg's end already (an "arrives" leg ends the walk, else plan again next tick)
         if (idx >= leg.length) { if (leg.arrives) { arrived(); } else { leg = null; planT = 20; } input.release(); return; }
@@ -269,7 +302,7 @@ final class OwnWalk {
         int tx = leg.xyz[3 * k], ty = leg.xyz[3 * k + 1], tz = leg.xyz[3 * k + 2];
         double cx = tx + 0.5 - p.getX(), cz = tz + 0.5 - p.getZ(), hd = Math.sqrt(cx * cx + cz * cz);
         // reached: over the cell (a drop counts when level with it or below)
-        boolean there = hd < 0.35 && p.getY() < ty + 1.2 && (p.onGround() || ty < py || leg.move[k] == Nav.SWIM || leg.move[k] == Nav.LADDER);
+        boolean there = hd < 0.35 && p.getY() < ty + (handsOff && range < 0 && k == leg.length - 1 ? 0.6 : 1.2) && (p.onGround() || ty < py || leg.move[k] == Nav.SWIM || leg.move[k] == Nav.LADDER);
         // on a level run of walk steps the corner of the staircase the 4-way search draws is cut: a cell counts as passed a little earlier
         // (any cell up to the one it steers at: going by k at a distance it stood beyond the corner until the 3 s stall, 213 times in one run)
         if (aimLeg != leg || aimK != k) { aimLeg = leg; aimK = k; aim = WalkFollow.aim(leg, k, plan(mc)::cuttable, plan(mc)::leaf); }
@@ -287,6 +320,10 @@ final class OwnWalk {
         if (WalkGate.needed(world(mc), leg, k) && gateStep(mc, p, k)) return;
         if (leg.move[k] == Nav.MINE) {
             int ax = leg.xyz[3 * (k - 1)], ay = leg.xyz[3 * (k - 1) + 1], az = leg.xyz[3 * (k - 1) + 2];
+            if (!(tx == ax && tz == az) && floorLost(mc, tx, ty - 1, tz)) {
+                if (VERBOSE) mcbc.McbcMod.LOG.info("[ownwalk] no floor to dig on to at {},{},{} ({}), replan; player {},{},{}", tx, ty - 1, tz, mc.level.getBlockState(new BlockPos(tx, ty - 1, tz)), px, py, pz);
+                stopDig(mc); plan(mc).blockEdge(ax, ay, az, tx, ty, tz); plan(mc).invalidate(); leg = null; stuckT = 0; input.release(); return;
+            }
             if (px == ax && pz == az || hd < 1.2) {
                 boolean acted;
                 try { acted = mineStep(mc, p, ax, ay, az, tx, ty, tz); } catch (RuntimeException e) { acted = false; }
@@ -331,7 +368,14 @@ final class OwnWalk {
         if (mv == Nav.LADDER) {
             input.sprint = false;
             if (ty > p.blockPosition().getY() || p.getY() < ty - 0.2) input.jump = true;   // up a vine or ladder: jump held
-            else if (ty < p.blockPosition().getY()) input.forward = hd > 0.5;           // down: let it slide
+            else if (ty < p.blockPosition().getY()) {
+                var st = mc.level.getBlockState(new BlockPos(tx, ty, tz));
+                if (p.onGround() && st.getBlock() instanceof net.minecraft.world.level.block.LadderBlock) {
+                    // it stands on the ladder's own top edge, 3/16 wide: the body falls past it only from the very middle of the cell on, away from the wall
+                    var out = st.getValue(net.minecraft.world.level.block.LadderBlock.FACING);
+                    steer(p, tx + 0.5 + 0.12 * out.getStepX(), tz + 0.5 + 0.12 * out.getStepZ());
+                } else input.forward = hd > 0.5;           // down: let it slide
+            }
         }
         if (p.horizontalCollision && p.onGround()) input.jump = true;   // a step the plan did not count (a slab, snow)
         // in water the feet are not on the ground: a step up or out onto the bank is made with jump held (the water jump), never by waiting for onGround
@@ -383,7 +427,7 @@ final class OwnWalk {
         if (!gate.busy()) return;
         var run = GatherRun.current;
         // (the builder and the player in a pause steer themselves: a click would turn their view and change their slot)
-        if (run == null || run.state != GatherRun.State.RUNNING && run.state != GatherRun.State.SURVEY) { gate.forget(); return; }
+        if (!FarmRun.driving() && (run == null || run.state != GatherRun.State.RUNNING && run.state != GatherRun.State.SURVEY)) { gate.forget(); return; }
         if (mc.player == null || mc.player.containerMenu != mc.player.inventoryMenu || mc.gameMode != null && mc.gameMode.isDestroying()) return;
         closeBehind(mc);
     }
@@ -469,6 +513,17 @@ final class OwnWalk {
         return n;
     }
 
+    /** The run has all it needs and goes home (GatherRun.scaffoldRule). */
+    static boolean homeward;
+    /** Ticks a block may take to count as quick to dig. */
+    private static final int QUICK_DIG = 40;
+
+    private static int spareFooting(net.minecraft.client.player.LocalPlayer p) {
+        var have = new java.util.HashMap<String, Integer>();
+        for (int i = 0; i < 36; i++) { var st = p.getInventory().getItem(i); if (footing(st)) have.merge(kind(st), st.getCount(), Integer::sum); }
+        return mcb.gather.Footing.spare(have, footingFloors);
+    }
+
     /** What the run needs of each kind (GatherRun.scaffoldRule, every round): blocks above it go into pillars and bridges first. */
     static java.util.Map<String, Integer> footingFloors = java.util.Map.of();
     private static final int SWAPPING = -2;
@@ -493,6 +548,14 @@ final class OwnWalk {
     private static boolean mineDone(Minecraft mc, int ax, int ay, int az, int tx, int ty, int tz) {
         for (BlockPos c : mineCells(ax, ay, az, tx, ty, tz)) if (!passableCell(mc, c.getX(), c.getY(), c.getZ())) return false;
         return true;
+    }
+
+    /** The block a dig step is to stand on is gone since the plan, or is sand or gravel hanging over nothing: the digging beside it lets it drop
+     *  (seen: gravel over a cave fell three steps ahead, the walker went on by the old plan and fell 41). */
+    private static boolean floorLost(Minecraft mc, int x, int y, int z) {
+        if (passableCell(mc, x, y, z)) return true;
+        return mc.level.getBlockState(new BlockPos(x, y, z)).getBlock() instanceof net.minecraft.world.level.block.FallingBlock
+            && net.minecraft.world.level.block.FallingBlock.isFree(mc.level.getBlockState(new BlockPos(x, y - 1, z)));
     }
 
     private static boolean passableCell(Minecraft mc, int x, int y, int z) {
@@ -536,7 +599,10 @@ final class OwnWalk {
             if (p.getEyePosition().distanceTo(centre) > 4.3) { if (VERBOSE) mcbc.McbcMod.LOG.info("[ownwalk] dig: {} out of reach from {}", c, p.blockPosition()); stopDig(mc); return false; }
             if (digging == null || !digging.equals(c)) { digging = c.immutable(); digT = 0; }
             input.release();
-            if (p.isInWater()) input.jump = true;   // cutting a step into a high bank: stay afloat while breaking
+            // cutting a step into a high bank: stay afloat while breaking. Not in shallow water with ground underfoot and the head out: off the
+            // ground breaking takes five times as long, and the hopping lost the aim (seen: dirt not broken in 400 ticks)
+            BlockPos under = p.blockPosition().below();
+            if (p.isInWater() && (p.isUnderWater() || !mc.level.getBlockState(under).isFaceSturdy(mc.level, under, net.minecraft.core.Direction.UP))) input.jump = true;
             GatherRun.lookAt(p, centre);
             if (digT == 0) GatherRun.holdBestTool(mc, mc.level.getBlockState(c));
             AimFree.digTarget = digging;

@@ -138,6 +138,8 @@ class PortalKitTest {
                     assertTrue(store.get(t.item()) >= 0, "took more than stored: " + t);
                     inv.merge(t.item(), t.count(), Integer::sum);
                 }
+                case Step.Hunt h -> throw new AssertionError("no hunt in a portal kit: " + h);
+                case Step.Strip sp -> throw new AssertionError("no stripping in a portal kit: " + sp);
                 case Step.Gather g -> {
                     if (wander) near.clear();
                     if (g.item().equals("flint") && noFlint-- > 0) { inv.merge("gravel", 5, Integer::sum); return; }
@@ -159,6 +161,7 @@ class PortalKitTest {
                         inv.merge(c.recipe().output(), c.recipe().count(), Integer::sum);
                     }
                 }
+                case Step.Harden h -> throw new AssertionError("concrete in a portal's kit: " + h);
                 case Step.Smelt sm -> {
                     station(Planner.FURNACE);
                     use(sm.fuel(), sm.fuelCount());
